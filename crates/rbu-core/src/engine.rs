@@ -7,12 +7,13 @@ use crate::heuristics::InstallerHeuristics;
 use crate::model::{AppEntry, DiscoveryReport, ProviderFailure};
 use crate::paths::SystemPaths;
 use crate::ports::{
-    AppProvider, AppxPackageSource, FileSystem, MsiProductSource, RegistryReader, SignatureVerifier,
+    AppProvider, AppxPackageSource, FileSystem, MsiProductSource, OptionalFeatureSource,
+    RegistryReader, SignatureVerifier, WindowsUpdateSource,
 };
 use crate::providers::{
     AppxAppProvider, ChocolateyAppProvider, EaAppProvider, EpicAppProvider, GogAppProvider,
     MsiAppProvider, OrphanScanner, RegistryAppProvider, ScoopAppProvider, SteamAppProvider,
-    UbisoftAppProvider, WingetAppProvider,
+    UbisoftAppProvider, WindowsFeatureProvider, WindowsUpdateProvider, WingetAppProvider,
 };
 use crate::signature::SignatureVerification;
 
@@ -44,6 +45,10 @@ pub struct DiscoverySources {
     pub msi_products: Arc<dyn MsiProductSource>,
     /// AppX/WinRT package source supplied by the platform crate.
     pub appx_packages: Arc<dyn AppxPackageSource>,
+    /// Windows Optional Feature source supplied by the platform crate.
+    pub optional_features: Arc<dyn OptionalFeatureSource>,
+    /// Installed Windows update source supplied by the platform crate.
+    pub windows_updates: Arc<dyn WindowsUpdateSource>,
     /// Authenticode verifier used by the signature-verification pass.
     pub signature_verifier: Arc<dyn SignatureVerifier>,
 }
@@ -75,7 +80,7 @@ impl DiscoveryEngine {
     }
 
     /// Build the standard Windows discovery engine shared by the CLI and GUI.
-    /// Registers all 11 providers in canonical order and wires the orphan
+    /// Registers all 13 providers in canonical order and wires the orphan
     /// scanner, signature verification and installer heuristics.
     pub fn default_windows(
         sources: DiscoverySources,
@@ -109,6 +114,14 @@ impl DiscoveryEngine {
             Box::new(GogAppProvider::new(sources.registry.clone())),
             Box::new(EaAppProvider::new(sources.registry.clone())),
             Box::new(UbisoftAppProvider::new(sources.registry.clone())),
+            Box::new(WindowsFeatureProvider::new(
+                sources.optional_features,
+                paths.windows_dir.clone(),
+            )),
+            Box::new(WindowsUpdateProvider::new(
+                sources.windows_updates,
+                paths.windows_dir.clone(),
+            )),
         ];
 
         let orphan = OrphanScanner::new(sources.fs.clone(), paths).with_services(sources.registry);
@@ -207,6 +220,22 @@ mod tests {
         }
     }
 
+    struct StubOptionalFeatures;
+
+    impl OptionalFeatureSource for StubOptionalFeatures {
+        fn features(&self) -> Result<Vec<crate::ports::OptionalFeatureInfo>, ProviderError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct StubWindowsUpdates;
+
+    impl WindowsUpdateSource for StubWindowsUpdates {
+        fn updates(&self) -> Result<Vec<crate::ports::WindowsUpdateInfo>, ProviderError> {
+            Ok(Vec::new())
+        }
+    }
+
     struct StubSignatureVerifier;
 
     impl SignatureVerifier for StubSignatureVerifier {
@@ -223,6 +252,8 @@ mod tests {
                 registry: Arc::new(MockRegistry::new()),
                 msi_products: Arc::new(StubMsiProducts),
                 appx_packages: Arc::new(StubAppxPackages),
+                optional_features: Arc::new(StubOptionalFeatures),
+                windows_updates: Arc::new(StubWindowsUpdates),
                 signature_verifier: Arc::new(StubSignatureVerifier),
             },
             &SystemPaths::default(),
@@ -246,7 +277,9 @@ mod tests {
                 "epic",
                 "gog",
                 "ea",
-                "ubisoft"
+                "ubisoft",
+                "windows-feature",
+                "windows-update"
             ]
         );
     }

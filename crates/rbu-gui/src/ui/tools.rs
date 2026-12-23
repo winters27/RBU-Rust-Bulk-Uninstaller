@@ -245,7 +245,7 @@ pub fn menu(
             }
             if ui
                 .add_enabled(preset_enabled, menu_item("Load preset…"))
-                .on_hover_text("Review matched and missing apps before applying a .rbul preset")
+                .on_hover_text("Review matched and missing apps before applying a .rbul preset or read-only .bcul list")
                 .on_disabled_hover_text(preset_disabled_hover)
                 .clicked()
             {

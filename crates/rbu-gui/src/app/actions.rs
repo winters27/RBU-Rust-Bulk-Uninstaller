@@ -268,7 +268,7 @@ impl RbuApp {
             return;
         }
         self.preset_dialog_open = true;
-        self.set_status("Choose a .rbul preset to review…");
+        self.set_status("Choose a .rbul preset or .bcul list to review…");
     }
 
     pub(super) fn apply_loaded_preset(&mut self, loaded: ui::presets_modal::LoadedPreset) {

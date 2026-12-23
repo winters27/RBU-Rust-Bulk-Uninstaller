@@ -12,12 +12,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::state::settings::state_path;
-
 /// Newest entries kept on disk; older removals are pruned first-in first-out.
 pub const HISTORY_LIMIT: usize = 500;
 pub const HISTORY_VERSION: u32 = 1;
-pub const HISTORY_FILE: &str = "uninstall-history.json";
+pub const HISTORY_FILE: &str = rbu_core::footprint::UNINSTALL_HISTORY_FILE;
 /// `.reg` files one backup folder may contribute to the restore action.
 ///
 /// A run writes one file per registry key; the cap keeps a hand-edited folder
@@ -135,7 +133,7 @@ pub struct HistoryLoad {
 
 /// `%APPDATA%\rbu\uninstall-history.json`, beside `gui-state.json`.
 pub fn history_path() -> PathBuf {
-    state_path().with_file_name(HISTORY_FILE)
+    rbu_core::footprint::uninstall_history_path()
 }
 
 /// `.reg` files under `directory`, sorted by file name and capped at

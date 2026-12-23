@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use rbu_core::ports::FileSystem;
 use rbu_core::util::format_bytes;
-use rbu_core::{AppEntry, CertificateStatus, DiscoveryReport};
+use rbu_core::{AppEntry, AppSource, CertificateStatus, DiscoveryReport};
 
 use crate::cli::{ListArgs, SortField};
 use crate::commands::{installer_name, source_name};
@@ -75,10 +75,25 @@ pub fn run(args: ListArgs, context: &Context) -> Result<ExitStatus, CommandError
 
 /// Decide whether one discovered app survives the filters.
 fn keep_app(app: &AppEntry, args: &ListArgs, fs: &dyn FileSystem, query: &str) -> bool {
-    if !args.all && app.is_system_component {
+    let include_windows_component = match app.source {
+        AppSource::WindowsFeature => {
+            args.include_features || args.source == Some(AppSource::WindowsFeature)
+        }
+        AppSource::WindowsUpdate => {
+            args.include_updates || args.source == Some(AppSource::WindowsUpdate)
+        }
+        _ => false,
+    };
+    if !args.all && !include_windows_component && app.is_system_component {
         return false;
     }
     if args.source.is_some_and(|source| app.source != source) {
+        return false;
+    }
+    if args
+        .drive
+        .is_some_and(|drive| app.install_drive() != Some(drive))
+    {
         return false;
     }
     if args.dead_only && !rbu_core::is_dead_registry_entry(app, fs) {
@@ -167,8 +182,11 @@ mod tests {
     fn args() -> ListArgs {
         ListArgs {
             source: None,
+            drive: None,
             filter: None,
             all: false,
+            include_features: false,
+            include_updates: false,
             dead_only: false,
             unsigned_only: false,
             sort: None,
@@ -245,6 +263,22 @@ mod tests {
             !keep_app(&invalid, &options, &MissingFileSystem, ""),
             "the GUI filter is exactly CertificateStatus::Unsigned"
         );
+    }
+
+    #[test]
+    fn drive_filter_keeps_only_apps_on_the_requested_drive() {
+        let mut on_d = app("d-app", "D App");
+        on_d.install_location = Some(r"D:\Apps\D".into());
+        let mut on_c = app("c-app", "C App");
+        on_c.install_location = Some(r"C:\Apps\C".into());
+        let unknown = app("unknown", "Unknown");
+        let options = ListArgs {
+            drive: Some('D'),
+            ..args()
+        };
+        assert!(keep_app(&on_d, &options, &MissingFileSystem, ""));
+        assert!(!keep_app(&on_c, &options, &MissingFileSystem, ""));
+        assert!(!keep_app(&unknown, &options, &MissingFileSystem, ""));
     }
 
     #[test]
@@ -346,5 +380,44 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(13_500_000), "12.9 MB");
         assert_eq!(format_bytes(1_500_000_000), "1.4 GB");
+    }
+
+    #[test]
+    fn windows_components_need_an_explicit_visibility_or_source_flag() {
+        let mut feature = AppEntry::new("winfeature:NetFx3", "NetFx3", AppSource::WindowsFeature);
+        feature.is_system_component = true;
+        let mut update =
+            AppEntry::new("winupdate:KB5043076", "KB5043076", AppSource::WindowsUpdate);
+        update.is_system_component = true;
+
+        assert!(!keep_app(&feature, &args(), &MissingFileSystem, ""));
+        assert!(!keep_app(&update, &args(), &MissingFileSystem, ""));
+
+        let features = ListArgs {
+            include_features: true,
+            ..args()
+        };
+        assert!(keep_app(&feature, &features, &MissingFileSystem, ""));
+        assert!(!keep_app(&update, &features, &MissingFileSystem, ""));
+
+        let updates = ListArgs {
+            include_updates: true,
+            ..args()
+        };
+        assert!(!keep_app(&feature, &updates, &MissingFileSystem, ""));
+        assert!(keep_app(&update, &updates, &MissingFileSystem, ""));
+
+        let only_updates = ListArgs {
+            source: Some(AppSource::WindowsUpdate),
+            ..args()
+        };
+        assert!(keep_app(&update, &only_updates, &MissingFileSystem, ""));
+        assert!(!keep_app(&feature, &only_updates, &MissingFileSystem, ""));
+        assert!(!keep_app(
+            &app("registry", "Registry"),
+            &only_updates,
+            &MissingFileSystem,
+            ""
+        ));
     }
 }

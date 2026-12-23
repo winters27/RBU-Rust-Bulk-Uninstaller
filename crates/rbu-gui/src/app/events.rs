@@ -383,8 +383,8 @@ impl RbuApp {
                 GuiEvent::PresetLoadFinished(result) => {
                     self.preset_dialog_open = false;
                     match result {
-                        Ok(Some((preset, resolution))) => {
-                            self.preset_modal.open_loaded(preset, resolution);
+                        Ok(Some(loaded)) => {
+                            self.preset_modal.open_loaded(loaded);
                         }
                         Ok(None) => self.set_status("Preset load cancelled"),
                         Err(message) => self.set_error(message),
@@ -533,6 +533,10 @@ impl RbuApp {
                     if self.update_ui.on_ready() {
                         let _ = self.command_tx.send(GuiCommand::ApplyPreparedUpdate);
                         tracing::info!(version = %prepared.plan.version, "update verified");
+                    } else {
+                        // The user cancelled while the final chunks were verified.
+                        // Ask the worker to discard the prepared staging directory.
+                        let _ = self.command_tx.send(GuiCommand::CancelUpdateDownload);
                     }
                 }
                 GuiEvent::UpdateFailed(message) => {
@@ -1509,25 +1513,27 @@ mod tests {
         let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
         app.preset_dialog_open = true;
         event_tx
-            .send(GuiEvent::PresetLoadFinished(Ok(Some((
-                rbu_core::RbulPreset {
-                    version: 1,
-                    name: Some("Demo".into()),
-                    filters: rbu_core::PresetFilters::default(),
-                    apps: vec![rbu_core::PresetApp {
-                        id: "app".into(),
-                        name: "App".into(),
-                        publisher: None,
-                        source: None,
-                    }],
-                },
-                rbu_core::PresetResolution {
-                    explicit: vec![0],
-                    matched: Vec::new(),
-                    missing: Vec::new(),
-                    selected: vec![0],
-                },
-            )))))
+            .send(GuiEvent::PresetLoadFinished(Ok(Some(
+                crate::ui::presets_modal::LoadedPreset::from_rbul(
+                    rbu_core::RbulPreset {
+                        version: 1,
+                        name: Some("Demo".into()),
+                        filters: rbu_core::PresetFilters::default(),
+                        apps: vec![rbu_core::PresetApp {
+                            id: "app".into(),
+                            name: "App".into(),
+                            publisher: None,
+                            source: None,
+                        }],
+                    },
+                    rbu_core::PresetResolution {
+                        explicit: vec![0],
+                        matched: Vec::new(),
+                        missing: Vec::new(),
+                        selected: vec![0],
+                    },
+                ),
+            ))))
             .unwrap();
         app.drain_events(&ctx);
         assert!(!app.preset_dialog_open);

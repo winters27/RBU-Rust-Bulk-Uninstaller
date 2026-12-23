@@ -39,9 +39,7 @@ pub struct Win32SignatureVerifier {
 
 impl Win32SignatureVerifier {
     pub fn new() -> Self {
-        let cache_path = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .map(|dir| dir.join("rbu").join("sig-cache.v1"));
+        let cache_path = rbu_core::footprint::signature_cache_path();
         Self::with_cache_path(cache_path)
     }
 

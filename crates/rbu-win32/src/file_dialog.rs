@@ -180,7 +180,8 @@ pub fn save_rbul_preset_file() -> Result<Option<PathBuf>, Win32Error> {
         .map_err(|_| Win32Error::Message("the preset save dialog thread panicked".into()))?
 }
 
-/// Shows the open dialog for an `.rbul` preset on a dedicated STA thread.
+/// Shows the open dialog for an `.rbul` preset or read-only `.bcul` list on a
+/// dedicated STA thread.
 pub fn pick_rbul_preset_file() -> Result<Option<PathBuf>, Win32Error> {
     let handle = std::thread::Builder::new()
         .name("rbu-preset-open-dialog".into())
@@ -196,6 +197,28 @@ pub fn pick_rbul_preset_file() -> Result<Option<PathBuf>, Win32Error> {
 fn rbul_filter_specs() -> (Vec<COMDLG_FILTERSPEC>, Vec<Vec<u16>>, Vec<Vec<u16>>) {
     let labels = vec![to_wide("RBU preset (*.rbul)")];
     let spec_texts = vec![to_wide("*.rbul")];
+    let specs = labels
+        .iter()
+        .zip(&spec_texts)
+        .map(|(label, spec)| COMDLG_FILTERSPEC {
+            pszName: PCWSTR(label.as_ptr()),
+            pszSpec: PCWSTR(spec.as_ptr()),
+        })
+        .collect();
+    (specs, labels, spec_texts)
+}
+
+fn uninstall_list_filter_specs() -> (Vec<COMDLG_FILTERSPEC>, Vec<Vec<u16>>, Vec<Vec<u16>>) {
+    let labels = vec![
+        to_wide("Uninstall lists (*.rbul, *.bcul)"),
+        to_wide("RBU presets (*.rbul)"),
+        to_wide("Bulk Crap Uninstaller lists (*.bcul)"),
+    ];
+    let spec_texts = vec![
+        to_wide("*.rbul;*.bcul"),
+        to_wide("*.rbul"),
+        to_wide("*.bcul"),
+    ];
     let specs = labels
         .iter()
         .zip(&spec_texts)
@@ -267,7 +290,7 @@ fn run_open_rbul_dialog() -> Result<Option<PathBuf>, Win32Error> {
             .SetOptions(FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST)
             .map_err(|error| dialog_error("could not configure the preset open dialog", error))?;
     }
-    let (specs, _labels, _spec_texts) = rbul_filter_specs();
+    let (specs, _labels, _spec_texts) = uninstall_list_filter_specs();
     // SAFETY: `dialog` is live; spec pointers stay valid for the call.
     unsafe {
         dialog
@@ -578,5 +601,18 @@ mod tests {
         assert_eq!(specs.len(), 1);
         assert_eq!(utf16_to_string(&labels[0]), "RBU preset (*.rbul)");
         assert_eq!(utf16_to_string(&texts[0]), "*.rbul");
+    }
+
+    #[test]
+    fn uninstall_list_open_dialog_accepts_rbul_and_bcul() {
+        let (specs, labels, texts) = uninstall_list_filter_specs();
+        assert_eq!(specs.len(), 3);
+        assert_eq!(
+            utf16_to_string(&labels[0]),
+            "Uninstall lists (*.rbul, *.bcul)"
+        );
+        assert_eq!(utf16_to_string(&texts[0]), "*.rbul;*.bcul");
+        assert_eq!(utf16_to_string(&texts[1]), "*.rbul");
+        assert_eq!(utf16_to_string(&texts[2]), "*.bcul");
     }
 }

@@ -159,6 +159,8 @@ fn source_label_lower(source: AppSource) -> &'static str {
         AppSource::Ea => "ea",
         AppSource::Ubisoft => "ubisoft",
         AppSource::Orphaned => "orphaned",
+        AppSource::WindowsFeature => "windows feature",
+        AppSource::WindowsUpdate => "windows update",
     }
 }
 

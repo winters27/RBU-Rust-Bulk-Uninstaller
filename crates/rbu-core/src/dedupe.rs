@@ -44,6 +44,12 @@ pub fn dedupe(apps: Vec<AppEntry>) -> Vec<AppEntry> {
         let mut name_versions: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
 
         for (index, app) in apps.iter().enumerate() {
+            // Windows Features and updates are identified by their own Windows
+            // IDs. Never merge them with ordinary uninstall entries (or each
+            // other), or leftover/force metadata could leak onto them.
+            if app.source.is_windows_component() {
+                continue;
+            }
             if let Some(code) = msi_product_code(app) {
                 match product_codes.entry(code) {
                     std::collections::hash_map::Entry::Occupied(entry) => {
@@ -241,6 +247,7 @@ fn locations_compatible(left: Option<&str>, right: Option<&str>) -> bool {
 
 fn source_priority(source: AppSource) -> u8 {
     match source {
+        AppSource::WindowsFeature | AppSource::WindowsUpdate => 9,
         AppSource::Msi => 8,
         AppSource::AppX => 7,
         AppSource::Registry => 6,

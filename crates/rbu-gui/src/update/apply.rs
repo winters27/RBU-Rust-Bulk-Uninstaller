@@ -13,10 +13,14 @@ use super::PreparedUpdate;
 /// binaries it owns, and the portable helper waits for this process to end
 /// before it copies over locked executables.
 pub fn apply_update(prepared: &PreparedUpdate, elevated: bool) -> Result<(), String> {
-    match prepared.plan.kind {
+    let result = match prepared.plan.kind {
         AssetKind::Installer => launch_installer(prepared, elevated),
         AssetKind::Portable => launch_portable(prepared, elevated),
+    };
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&prepared.temp_dir);
     }
+    result
 }
 
 /// Wording for a failed handoff. A dismissed UAC prompt is a retryable state, not
@@ -36,7 +40,13 @@ fn launch_installer(prepared: &PreparedUpdate, elevated: bool) -> Result<(), Str
     // instead of CreateProcess failing with ERROR_ELEVATION_REQUIRED.
     rbu_win32::launch_installer_checked(&prepared.payload, prepared.scope, elevated)
         .map(drop)
-        .map_err(launch_error_message)
+        .map_err(launch_error_message)?;
+    if let Err(error) =
+        rbu_win32::spawn_installer_update_cleanup(&prepared.temp_dir, std::process::id())
+    {
+        tracing::warn!(%error, "could not start the update staging cleanup helper");
+    }
+    Ok(())
 }
 
 fn launch_portable(prepared: &PreparedUpdate, elevated: bool) -> Result<(), String> {
@@ -48,8 +58,8 @@ fn launch_portable(prepared: &PreparedUpdate, elevated: bool) -> Result<(), Stri
     }
     let staged = prepared.staged_dir();
     let _ = fs::remove_dir_all(&staged);
-    // Guard only `staged`: on error the caller keeps `PreparedUpdate`
-    // (payload + temp_dir) for retry; on success the helper owns cleanup.
+    // The guard cleans the extracted tree if extraction fails; a failed
+    // handoff is cleaned up as a whole by `apply_update`.
     let staging_guard = StagingGuard::new(staged.clone());
     fs::create_dir_all(&staged)
         .map_err(|error| format!("could not create {}: {error}", staged.display()))?;
@@ -120,11 +130,14 @@ mod tests {
         };
         let staged = prepared.staged_dir();
 
-        let error = launch_portable(&prepared, false).expect_err("bad zip must fail");
+        let error = apply_update(&prepared, false).expect_err("bad zip must fail");
 
         assert!(error.contains("could not unpack"), "{error}");
         assert!(!staged.exists(), "extract failure must clean staged");
-        assert!(temp_dir.exists(), "prepared temp_dir is retained for retry");
-        assert!(payload.exists(), "payload is retained for retry");
+        assert!(
+            !temp_dir.exists(),
+            "a failed handoff must clean the whole prepared staging directory"
+        );
+        assert!(!payload.exists(), "payload must not be left behind");
     }
 }

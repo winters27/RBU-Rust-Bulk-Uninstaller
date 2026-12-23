@@ -132,7 +132,7 @@ pub struct RbuApp {
     onboarding_completed: bool,
     onboarding: ui::onboarding::OnboardingState,
     preset_modal: ui::presets_modal::PresetModalState,
-    /// A native `.rbul` save/load dialog is open on the worker.
+    /// A native `.rbul` save or `.rbul`/`.bcul` open dialog is open on the worker.
     preset_dialog_open: bool,
     /// Last observed RBU top-level window handle for taskbar completion flash.
     window_handle: isize,
@@ -505,11 +505,14 @@ impl RbuApp {
         if has_sized && !self.wizard.open {
             self.footprint(ui);
         }
-        if !self.wizard.open
-            && (self.tab == Tab::Applications
-                || (self.tab == Tab::Hidden && self.model.hidden_count() > 0))
-        {
-            self.sidebar(ui);
+        if !self.wizard.open {
+            if self.tab == Tab::Startup {
+                self.startup_sidebar(ui);
+            } else if self.tab == Tab::Applications
+                || (self.tab == Tab::Hidden && self.model.hidden_count() > 0)
+            {
+                self.sidebar(ui);
+            }
         }
         if matches!(self.tab, Tab::Applications | Tab::Hidden) && !self.wizard.open {
             self.inspector_panel(ui);

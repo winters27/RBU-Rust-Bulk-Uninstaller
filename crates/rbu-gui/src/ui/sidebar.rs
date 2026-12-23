@@ -6,6 +6,7 @@ use egui::{
     Align, CornerRadius, Id, Label, Layout, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Ui,
     Vec2, WidgetInfo, WidgetType,
 };
+use rbu_core::util::format_bytes;
 use rbu_core::AppSource;
 
 use crate::state::filters::{AppTag, Filters, SOURCE_FILTERS};
@@ -37,7 +38,7 @@ pub struct SidebarOutput {
     pub group_by_changed: bool,
 }
 
-const SOURCE_GROUPS: [(&str, &[AppSource]); 3] = [
+const SOURCE_GROUPS: [(&str, &[AppSource]); 4] = [
     (
         "Desktop & Package Managers",
         &[
@@ -60,6 +61,10 @@ const SOURCE_GROUPS: [(&str, &[AppSource]); 3] = [
         ],
     ),
     ("Orphaned", &[AppSource::Orphaned]),
+    (
+        "System Components",
+        &[AppSource::WindowsFeature, AppSource::WindowsUpdate],
+    ),
 ];
 
 const SEARCH_FIELDS: [(SearchField, &str); 5] = [
@@ -76,7 +81,7 @@ const SEARCH_MODES: [(SearchMode, &str); 3] = [
     (SearchMode::Regex, "Regex"),
 ];
 
-fn section_title(ui: &mut Ui, text: &str) {
+pub(crate) fn section_title(ui: &mut Ui, text: &str) {
     let tokens = *theme::tokens(ui);
     ui.add_space(8.0);
     ui.label(
@@ -94,16 +99,21 @@ fn checkbox_row(ui: &mut Ui, checked: bool, label: &str, tooltip: &str) -> bool 
         .clicked()
 }
 
-fn source_row(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn source_row_colors(
     ui: &mut Ui,
-    source: AppSource,
     label: &str,
-    count: usize,
+    active_colors: theme::PillColors,
     enabled: bool,
+    count: usize,
+    toggle_tooltip: &str,
+    excluded_tooltip: &str,
+    only_tooltip: &str,
+    count_tooltip: &str,
 ) -> (bool, bool) {
     let tokens = *theme::tokens(ui);
     let colors = if enabled {
-        tokens.source_pill(source)
+        active_colors
     } else {
         theme::PillColors {
             fill: tokens.surface_subtle,
@@ -112,22 +122,20 @@ fn source_row(
         }
     };
     let tooltip = if enabled {
-        format!("Toggle the {label} source filter")
+        toggle_tooltip
     } else {
-        format!("{label} is excluded — click to include it")
+        excluded_tooltip
     };
     let mut toggled = false;
     let mut only = false;
     ui.horizontal(|ui| {
-        if pill_button(ui, label, colors, enabled, &tooltip).clicked() {
+        if pill_button(ui, label, colors, enabled, tooltip).clicked() {
             toggled = true;
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let only_response =
-                ghost_button(ui, "Only").on_hover_text(format!("Show only {label}"));
-            only_response.widget_info(|| {
-                WidgetInfo::labeled(WidgetType::Button, true, format!("Show only {label}"))
-            });
+            let only_response = ghost_button(ui, "Only").on_hover_text(only_tooltip);
+            only_response
+                .widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, only_tooltip));
             if only_response.clicked() {
                 only = true;
             }
@@ -138,24 +146,69 @@ fn source_row(
                     .color(tokens.text_muted),
             )
             .on_hover_ui(|ui| {
-                ui.label(format!(
-                    "{count} {label} apps match the current search and filters"
-                ));
+                ui.label(count_tooltip);
             });
         });
     });
     (toggled, only)
 }
 
+fn source_row(
+    ui: &mut Ui,
+    source: AppSource,
+    label: &str,
+    count: usize,
+    enabled: bool,
+) -> (bool, bool) {
+    let tokens = *theme::tokens(ui);
+    source_row_colors(
+        ui,
+        label,
+        tokens.source_pill(source),
+        enabled,
+        count,
+        &format!("Toggle the {label} source filter"),
+        &format!("{label} is excluded — click to include it"),
+        &format!("Show only {label}"),
+        &format!("{count} {label} apps match the current search and filters"),
+    )
+}
+
+fn drive_row(ui: &mut Ui, label: &str, count: usize, bytes: u64, enabled: bool) -> (bool, bool) {
+    let tokens = *theme::tokens(ui);
+    source_row_colors(
+        ui,
+        label,
+        tokens.drive_pill,
+        enabled,
+        count,
+        &format!("Toggle the {label} drive filter"),
+        &format!("{label} is excluded — click to include it"),
+        &format!("Show only apps on {label}"),
+        &format!("{label} — {count} apps · {}", format_bytes(bytes)),
+    )
+}
+
 fn legend_row(ui: &mut Ui, label: &str, swatch: egui::Color32, tooltip: &str) {
+    legend_row_optional(ui, label, Some(swatch), tooltip);
+}
+
+pub(crate) fn legend_row_optional(
+    ui: &mut Ui,
+    label: &str,
+    swatch: Option<egui::Color32>,
+    tooltip: &str,
+) {
     let tokens = *theme::tokens(ui);
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 14.0), Sense::hover());
-        let bar = Rect::from_min_size(
-            Pos2::new(rect.center().x - 1.5, rect.top() + 1.0),
-            Vec2::new(3.0, rect.height() - 2.0),
-        );
-        ui.painter().rect_filled(bar, CornerRadius::same(1), swatch);
+        if let Some(swatch) = swatch {
+            let bar = Rect::from_min_size(
+                Pos2::new(rect.center().x - 1.5, rect.top() + 1.0),
+                Vec2::new(3.0, rect.height() - 2.0),
+            );
+            ui.painter().rect_filled(bar, CornerRadius::same(1), swatch);
+        }
         ui.label(RichText::new(label).size(11.5).color(tokens.text_muted))
             .on_hover_text(tooltip);
     });
@@ -179,100 +232,39 @@ pub fn show_panel(
     force_collapsed: bool,
     group_by: &mut GroupBy,
 ) -> SidebarOutput {
-    let ctx = root.ctx().clone();
-    let tokens = *theme::tokens(root);
-    let mut output = SidebarOutput::default();
-    let expanded = !*collapsed && !force_collapsed;
-    let clamped_width = if width.is_finite() {
-        width.clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX)
-    } else {
-        SIDEBAR_WIDTH_DEFAULT
-    };
-    if expanded && (!width.is_finite() || (*width - clamped_width).abs() > 0.5) {
-        *width = clamped_width;
-        output.layout_changed = true;
-    }
-    let target_width = if expanded { clamped_width } else { 0.0 };
-    let animation_time = ctx.global_style().animation_time;
-    let resize_id = Id::new("applications-sidebar").with("__resize");
-    let resizing = ctx
-        .read_response(resize_id)
-        .is_some_and(|response| response.dragged() || response.drag_stopped());
-    let animated_width = if animation_time <= 0.0 || resizing {
-        ctx.animate_value_with_time(Id::new(SIDEBAR_ANIM_ID), target_width, 0.0)
-    } else {
-        ctx.animate_value_with_time(
-            Id::new(SIDEBAR_ANIM_ID),
-            target_width,
-            SIDEBAR_ANIMATION_SECONDS,
-        )
-    };
-    // Keep the collapse animation ID alive for the chevron/content reveal.
-    let reveal = ctx.animate_bool_with_time(
-        Id::new(SIDEBAR_COLLAPSE_ANIM_ID),
-        expanded,
-        animation_time.min(0.12),
-    );
-    if animated_width <= 0.5 {
-        return output;
-    }
-    let fully_open = expanded
-        && (animated_width - target_width).abs() <= 0.5
-        && animated_width >= SIDEBAR_WIDTH_MIN - 0.5
-        && reveal >= 0.99;
-    let animating = !fully_open;
-
-    let frame = egui::Frame::new()
-        .fill(tokens.bg_panel)
-        .inner_margin(egui::Margin::symmetric(SIDEBAR_PAD_X, SIDEBAR_PAD_Y));
-    let panel = egui::Panel::left("applications-sidebar")
-        .frame(frame)
-        .show_separator_line(false);
-    let panel = if animating {
-        panel
-            .resizable(false)
-            .min_size(0.0)
-            .exact_size(animated_width)
-    } else {
-        panel
-            .resizable(true)
-            .min_size(SIDEBAR_WIDTH_MIN)
-            .max_size(SIDEBAR_WIDTH_MAX)
-            .default_size(target_width)
-    };
-
-    let response = panel.show(root, |ui| {
-        let content_width = ui.available_width().max(0.0);
-        ui.set_min_width(content_width);
-        ui.set_max_width(content_width);
-        // The panel's scrollbar floats over its viewport; reserve a trailing
-        // gutter so the fixed search and scrolled rows clear it.
-        let row_width = (content_width - SIDEBAR_SCROLL_GUTTER).max(0.0);
-        let mut search_changed = false;
-        let mut options_changed = false;
-        let _ = ui.scope(|ui| {
-            ui.set_width(row_width);
-            let search_response = crate::ui::toolbar::sidebar_search_field(
-                ui,
-                search_id,
-                &mut model.search,
-                "Search apps, publishers, paths…",
-                focus_search,
-            );
-            search_changed = search_response.changed();
-            // At 200–240px the picker labels plus their icon/padding chrome
-            // (Publisher/Contains is the widest common pair) leave no reliable
-            // budget for a side-by-side row. Stack until the padded row exceeds
-            // that measured worst-case width instead of letting a ComboBox grow
-            // the panel past its clip edge.
-            let stacked = row_width < 208.0;
-            let combo_width = if stacked {
-                (row_width - 16.0).max(60.0)
-            } else {
-                ((row_width - 12.0) / 2.0).clamp(70.0, 122.0)
-            };
-            let field_combo =
-                |ui: &mut Ui, model: &mut AppListModel, options_changed: &mut bool| {
+    let (layout_changed, content) = show_panel_shell(
+        root,
+        width,
+        collapsed,
+        force_collapsed,
+        |ui, tokens, row_width| {
+            let mut output = SidebarOutput::default();
+            let mut search_changed = false;
+            let mut options_changed = false;
+            let _ = ui.scope(|ui| {
+                ui.set_width(row_width);
+                let search_response = crate::ui::toolbar::sidebar_search_field(
+                    ui,
+                    search_id,
+                    &mut model.search,
+                    "Search apps, publishers, paths…",
+                    focus_search,
+                );
+                search_changed = search_response.changed();
+                // At 200–240px the picker labels plus their icon/padding chrome
+                // (Publisher/Contains is the widest common pair) leave no reliable
+                // budget for a side-by-side row. Stack until the padded row exceeds
+                // that measured worst-case width instead of letting a ComboBox grow
+                // the panel past its clip edge.
+                let stacked = row_width < 208.0;
+                let combo_width = if stacked {
+                    (row_width - 16.0).max(60.0)
+                } else {
+                    ((row_width - 12.0) / 2.0).clamp(70.0, 122.0)
+                };
+                let field_combo = |ui: &mut Ui,
+                                   model: &mut AppListModel,
+                                   options_changed: &mut bool| {
                     egui::ComboBox::from_id_salt("search-field-selector")
                         .selected_text(model.search_options.field.label())
                         .width(combo_width)
@@ -289,76 +281,77 @@ pub fn show_panel(
                             }
                         });
                 };
-            let mode_combo = |ui: &mut Ui, model: &mut AppListModel, options_changed: &mut bool| {
-                egui::ComboBox::from_id_salt("search-mode-selector")
-                    .selected_text(model.search_options.mode.label())
-                    .width(combo_width)
-                    .show_ui(ui, |ui| {
-                        for (mode, label) in SEARCH_MODES {
-                            if ui
-                                .selectable_label(model.search_options.mode == mode, label)
-                                .clicked()
-                            {
-                                model.search_options.mode = mode;
-                                *options_changed = true;
-                                ui.close();
-                            }
-                        }
+                let mode_combo =
+                    |ui: &mut Ui, model: &mut AppListModel, options_changed: &mut bool| {
+                        egui::ComboBox::from_id_salt("search-mode-selector")
+                            .selected_text(model.search_options.mode.label())
+                            .width(combo_width)
+                            .show_ui(ui, |ui| {
+                                for (mode, label) in SEARCH_MODES {
+                                    if ui
+                                        .selectable_label(model.search_options.mode == mode, label)
+                                        .clicked()
+                                    {
+                                        model.search_options.mode = mode;
+                                        *options_changed = true;
+                                        ui.close();
+                                    }
+                                }
+                            });
+                    };
+                if stacked {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        field_combo(ui, model, &mut options_changed);
                     });
-            };
-            if stacked {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    field_combo(ui, model, &mut options_changed);
-                });
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    mode_combo(ui, model, &mut options_changed);
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    field_combo(ui, model, &mut options_changed);
-                    mode_combo(ui, model, &mut options_changed);
-                });
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if chip_toned(
-                    ui,
-                    model.search_options.invert,
-                    Tone::Accent,
-                    "Invert",
-                    "Show only apps that do not match the search",
-                )
-                .clicked()
-                {
-                    model.search_options.invert = !model.search_options.invert;
-                    options_changed = true;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        mode_combo(ui, model, &mut options_changed);
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        field_combo(ui, model, &mut options_changed);
+                        mode_combo(ui, model, &mut options_changed);
+                    });
                 }
-                if !model.search.is_empty() && ghost_button(ui, "Clear").clicked() {
-                    model.search.clear();
-                    search_changed = true;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if chip_toned(
+                        ui,
+                        model.search_options.invert,
+                        Tone::Accent,
+                        "Invert",
+                        "Show only apps that do not match the search",
+                    )
+                    .clicked()
+                    {
+                        model.search_options.invert = !model.search_options.invert;
+                        options_changed = true;
+                    }
+                    if !model.search.is_empty() && ghost_button(ui, "Clear").clicked() {
+                        model.search.clear();
+                        search_changed = true;
+                    }
+                });
+                if let Some(error) = &model.search_error {
+                    let error_response = ui.add(
+                        Label::new(
+                            RichText::new(format!("Invalid search: {error}"))
+                                .size(11.0)
+                                .color(tokens.danger),
+                        )
+                        .wrap(),
+                    );
+                    error_response.on_hover_text(format!("Search error: {error}"));
                 }
             });
-            if let Some(error) = &model.search_error {
-                let error_response = ui.add(
-                    Label::new(
-                        RichText::new(format!("Invalid search: {error}"))
-                            .size(11.0)
-                            .color(tokens.danger),
-                    )
-                    .wrap(),
-                );
-                error_response.on_hover_text(format!("Search error: {error}"));
+            if search_changed || options_changed {
+                model.recompute();
+                output.filters_changed = true;
             }
-        });
-        if search_changed || options_changed {
-            model.recompute();
-            output.filters_changed = true;
-        }
-        ui.add_space(6.0);
-        ScrollArea::vertical()
+            ui.add_space(6.0);
+            ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_min_width(row_width);
@@ -390,6 +383,24 @@ pub fn show_panel(
                     "Include orphaned apps",
                 ) {
                     model.filters.show_orphaned = !model.filters.show_orphaned;
+                    output.filters_changed = true;
+                }
+                if checkbox_row(
+                    ui,
+                    model.filters.show_windows_features,
+                    "Windows features",
+                    "Include Windows Optional Features (uninstall requires Administrator)",
+                ) {
+                    model.filters.show_windows_features = !model.filters.show_windows_features;
+                    output.filters_changed = true;
+                }
+                if checkbox_row(
+                    ui,
+                    model.filters.show_windows_updates,
+                    "Windows updates",
+                    "Include removable Windows Updates (uninstall requires Administrator)",
+                ) {
+                    model.filters.show_windows_updates = !model.filters.show_windows_updates;
                     output.filters_changed = true;
                 }
 
@@ -461,7 +472,7 @@ pub fn show_panel(
                         ui,
                         format!("Clear filters ({})", model.filters.active_count()),
                     )
-                    .on_hover_text("Reset visibility, quick filters, and source filters")
+                    .on_hover_text("Reset visibility, quick filters, source and drive filters")
                     .clicked()
                     {
                         model.filters = Filters::default();
@@ -533,6 +544,39 @@ pub fn show_panel(
                     }
                 });
 
+                let _ = ui.push_id("sidebar-drives", |ui| {
+                    let drive_len = model.detected_drives().len();
+                    if drive_len == 0 {
+                        return;
+                    }
+                    section_title(ui, "DRIVES");
+                    for index in 0..drive_len {
+                        let drive = model.detected_drives()[index];
+                        let label = format!("{drive}:\\");
+                        let active = model.filters.drives.contains(&drive);
+                        let enabled = model.filters.drives.is_empty() || active;
+                        let (toggled, only) = drive_row(
+                            ui,
+                            &label,
+                            model.drive_count(drive),
+                            model.drive_bytes(drive),
+                            enabled,
+                        );
+                        if toggled {
+                            model.filters.toggle_drive(drive);
+                            output.filters_changed = true;
+                        }
+                        if only {
+                            if model.filters.drives.as_slice() == [drive] {
+                                model.filters.clear_drives();
+                            } else {
+                                model.filters.drives = vec![drive];
+                            }
+                            output.filters_changed = true;
+                        }
+                    }
+                });
+
                 let _ = ui.push_id("sidebar-legend", |ui| {
                     section_title(ui, "COLOR LEGEND");
                     legend_row(
@@ -567,6 +611,96 @@ pub fn show_panel(
                     );
                 });
             });
+            output
+        },
+    );
+    let mut output = content.unwrap_or_default();
+    output.layout_changed |= layout_changed;
+    if output.filters_changed {
+        model.recompute();
+    }
+    output
+}
+
+/// Shared collapsible, resizable panel shell (width animation, splitter,
+/// surface fill, and right hairline) used by Applications, Hidden, and Startup.
+pub(crate) fn show_panel_shell<R>(
+    root: &mut egui::Ui,
+    width: &mut f32,
+    collapsed: &mut bool,
+    force_collapsed: bool,
+    content: impl FnOnce(&mut egui::Ui, &theme::Tokens, f32) -> R,
+) -> (bool, Option<R>) {
+    let ctx = root.ctx().clone();
+    let tokens = *theme::tokens(root);
+    let mut layout_changed = false;
+    let expanded = !*collapsed && !force_collapsed;
+    let clamped_width = if width.is_finite() {
+        width.clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX)
+    } else {
+        SIDEBAR_WIDTH_DEFAULT
+    };
+    if expanded && (!width.is_finite() || (*width - clamped_width).abs() > 0.5) {
+        *width = clamped_width;
+        layout_changed = true;
+    }
+    let target_width = if expanded { clamped_width } else { 0.0 };
+    let animation_time = ctx.global_style().animation_time;
+    let resize_id = Id::new("applications-sidebar").with("__resize");
+    let resizing = ctx
+        .read_response(resize_id)
+        .is_some_and(|response| response.dragged() || response.drag_stopped());
+    let animated_width = if animation_time <= 0.0 || resizing {
+        ctx.animate_value_with_time(Id::new(SIDEBAR_ANIM_ID), target_width, 0.0)
+    } else {
+        ctx.animate_value_with_time(
+            Id::new(SIDEBAR_ANIM_ID),
+            target_width,
+            SIDEBAR_ANIMATION_SECONDS,
+        )
+    };
+    // Keep the collapse animation ID alive for the chevron/content reveal.
+    let reveal = ctx.animate_bool_with_time(
+        Id::new(SIDEBAR_COLLAPSE_ANIM_ID),
+        expanded,
+        animation_time.min(0.12),
+    );
+    if animated_width <= 0.5 {
+        return (layout_changed, None);
+    }
+    let fully_open = expanded
+        && (animated_width - target_width).abs() <= 0.5
+        && animated_width >= SIDEBAR_WIDTH_MIN - 0.5
+        && reveal >= 0.99;
+    let animating = !fully_open;
+
+    let frame = egui::Frame::new()
+        .fill(tokens.bg_panel)
+        .inner_margin(egui::Margin::symmetric(SIDEBAR_PAD_X, SIDEBAR_PAD_Y));
+    let panel = egui::Panel::left("applications-sidebar")
+        .frame(frame)
+        .show_separator_line(false);
+    let panel = if animating {
+        panel
+            .resizable(false)
+            .min_size(0.0)
+            .exact_size(animated_width)
+    } else {
+        panel
+            .resizable(true)
+            .min_size(SIDEBAR_WIDTH_MIN)
+            .max_size(SIDEBAR_WIDTH_MAX)
+            .default_size(target_width)
+    };
+
+    let response = panel.show(root, |ui| {
+        let content_width = ui.available_width().max(0.0);
+        ui.set_min_width(content_width);
+        ui.set_max_width(content_width);
+        // The panel's scrollbar floats over its viewport; reserve a trailing
+        // gutter so the fixed search and scrolled rows clear it.
+        let row_width = (content_width - SIDEBAR_SCROLL_GUTTER).max(0.0);
+        content(ui, &tokens, row_width)
     });
 
     // Opaque 1px right hairline; the panel itself paints no frame stroke.
@@ -588,20 +722,15 @@ pub fn show_panel(
         let actual = panel_rect.width();
         if actual.is_finite() && (actual - *width).abs() > 0.5 {
             *width = actual.clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX);
-            output.layout_changed = true;
+            layout_changed = true;
             // Keep the animation value on the live splitter width so the
             // release frame never springs back toward the previous frame.
             ctx.animate_value_with_time(Id::new(SIDEBAR_ANIM_ID), *width, 0.0);
         }
-    } else {
-        if !fully_open {
-            ctx.request_repaint();
-        }
+    } else if !fully_open {
+        ctx.request_repaint();
     }
-    if output.filters_changed {
-        model.recompute();
-    }
-    output
+    (layout_changed, Some(response.inner))
 }
 
 #[cfg(test)]
@@ -1486,6 +1615,8 @@ mod tests {
                     )
                 })
                 .collect();
+            model.filters.show_windows_features = true;
+            model.filters.show_windows_updates = true;
             model.set_apps(apps);
             let mut width = SIDEBAR_WIDTH_DEFAULT;
             let mut collapsed = false;
@@ -1511,69 +1642,48 @@ mod tests {
                 });
                 full.shapes
             };
-            let _ = run(vec![Event::PointerMoved(pointer)]);
-            for _ in 0..3 {
-                let wheel = Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: Vec2::new(0.0, -110.0),
-                    phase: egui::TouchPhase::Move,
-                    modifiers: egui::Modifiers::NONE,
-                };
-                let _ = run(vec![Event::PointerMoved(pointer), wheel]);
-            }
-            let _ = run(vec![
-                Event::PointerMoved(pointer),
-                Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: Vec2::new(0.0, -55.0),
-                    phase: egui::TouchPhase::Move,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]);
-            let mut shapes = run(vec![Event::PointerMoved(pointer)]);
-            for _ in 0..15 {
-                shapes = run(vec![Event::PointerMoved(pointer)]);
-            }
             let row_right =
                 SIDEBAR_WIDTH_DEFAULT - f32::from(SIDEBAR_PAD_X) - SIDEBAR_SCROLL_GUTTER;
-            for (source, _) in SOURCE_FILTERS {
+            let mut verified = std::collections::HashSet::new();
+            let mut verify_source = |source: AppSource, shapes: &[egui::epaint::ClippedShape]| {
                 let label = source_label(source);
                 let expected = tokens.source_pill(source);
-                let (pill_rect, colors) = painted_pill_for(&shapes, label)
-                    .unwrap_or_else(|| panic!("{theme_setting:?}: missing {label} source pill"));
+                let Some((pill_rect, colors)) = painted_pill_for(shapes, label) else {
+                    return;
+                };
+                let Some(clipped) = shapes.iter().find(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) => {
+                        rect.rect == pill_rect
+                            && rect.fill == expected.fill
+                            && rect.stroke.width == 0.0
+                    }
+                    _ => false,
+                }) else {
+                    return;
+                };
+                assert!(
+                    pill_rect.left() >= clipped.clip_rect.left() - 0.5
+                        && pill_rect.right() <= clipped.clip_rect.right() + 0.5,
+                    "{theme_setting:?}: {label} pill is horizontally clipped: {pill_rect:?} in {:?}",
+                    clipped.clip_rect
+                );
+                if pill_rect.top() < clipped.clip_rect.top() - 0.5
+                    || pill_rect.bottom() > clipped.clip_rect.bottom() + 0.5
+                {
+                    return;
+                }
                 assert_eq!(
                     colors, expected,
                     "{theme_setting:?}: {label} source pill triplet mismatch"
                 );
                 assert_eq!(
-                    source_pill_label(&shapes, &pill_rect, label),
+                    source_pill_label(shapes, &pill_rect, label),
                     label,
                     "{theme_setting:?}: {label} pill is not labelled with the canonical source name"
                 );
-                let clipped = shapes
-                    .iter()
-                    .find(|clipped| match &clipped.shape {
-                        egui::Shape::Rect(rect) => {
-                            rect.rect == pill_rect
-                                && rect.fill == expected.fill
-                                && rect.stroke.width == 0.0
-                        }
-                        _ => false,
-                    })
-                    .unwrap_or_else(|| {
-                        panic!("{theme_setting:?}: {label} source pill fill was not painted")
-                    });
-                assert!(
-                    pill_rect.left() >= clipped.clip_rect.left() - 0.5
-                        && pill_rect.right() <= clipped.clip_rect.right() + 0.5
-                        && pill_rect.top() >= clipped.clip_rect.top() - 0.5
-                        && pill_rect.bottom() <= clipped.clip_rect.bottom() + 0.5,
-                    "{theme_setting:?}: {label} pill is clipped: {pill_rect:?} in {:?}",
-                    clipped.clip_rect
-                );
                 let mut only_rect = None;
                 let mut count_rect = None;
-                for clipped in &shapes {
+                for clipped in shapes {
                     let egui::Shape::Text(text) = &clipped.shape else {
                         continue;
                     };
@@ -1602,6 +1712,177 @@ mod tests {
                     pill_rect.right() <= row_right + 0.5 && only_rect.right() <= row_right + 0.5,
                     "{theme_setting:?}: {label} row escapes the padded sidebar at {row_right}"
                 );
+                verified.insert(source);
+            };
+            let initial_shapes = run(vec![Event::PointerMoved(pointer)]);
+            for (source, _) in SOURCE_FILTERS {
+                verify_source(source, &initial_shapes);
+            }
+            for _ in 0..80 {
+                let shapes = run(vec![
+                    Event::PointerMoved(pointer),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0.0, -40.0),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+                for (source, _) in SOURCE_FILTERS {
+                    verify_source(source, &shapes);
+                }
+            }
+            assert_eq!(
+                verified.len(),
+                SOURCE_FILTERS.len(),
+                "{theme_setting:?}: some source rows were never fully visible while scrolling"
+            );
+        }
+    }
+
+    #[test]
+    fn sidebar_drives_render_counts_and_only_in_both_themes_and_sizes() {
+        use crate::test_support::THEMES;
+        use egui::Event;
+        use rbu_core::AppEntry;
+        use std::path::PathBuf;
+
+        for theme_setting in THEMES {
+            for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
+                let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+                let ctx = Context::default();
+                theme::install_fonts(&ctx);
+                let mut applied_theme = None;
+                let mut applied_dark = None;
+                theme::apply(&ctx, theme_setting, &mut applied_theme, &mut applied_dark);
+                let active = ctx.theme();
+                let mut style = (*ctx.style_of(active)).clone();
+                style.animation_time = 0.0;
+                ctx.set_style_of(active, style);
+
+                let mut model = AppListModel::default();
+                let fixture = [
+                    ("Alpha", 'C'),
+                    ("Beta", 'C'),
+                    ("Gamma", 'D'),
+                    ("Delta", 'D'),
+                    ("Epsilon", 'D'),
+                    ("Zeta", 'E'),
+                ];
+                let apps = fixture
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (name, drive))| {
+                        let mut app =
+                            AppEntry::new(format!("drive-{index}"), *name, AppSource::Registry);
+                        app.install_location =
+                            Some(PathBuf::from(format!("{drive}:\\Apps\\{name}")));
+                        app.estimated_size_bytes = Some(1_000_000_000);
+                        app
+                    })
+                    .collect();
+                model.set_apps(apps);
+
+                let mut width_sidebar = SIDEBAR_WIDTH_DEFAULT;
+                let mut collapsed = false;
+                let mut focus = false;
+                let pointer = Pos2::new(100.0, height * 0.65);
+                let mut run = |events: Vec<Event>| -> Vec<egui::epaint::ClippedShape> {
+                    let input = RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(width, height),
+                        )),
+                        events,
+                        ..Default::default()
+                    };
+                    let full = ctx.run_ui(input, |ui| {
+                        let _ = show_panel(
+                            ui,
+                            &mut model,
+                            Id::new((
+                                "sidebar-drives-render-test",
+                                theme_setting as u8,
+                                width as u32,
+                            )),
+                            &mut focus,
+                            &mut width_sidebar,
+                            &mut collapsed,
+                            false,
+                            &mut GroupBy::default(),
+                        );
+                    });
+                    full.shapes
+                };
+                let drives = [("C:\\", "2"), ("D:\\", "3"), ("E:\\", "1")];
+                let all_drives_visible = |shapes: &[egui::epaint::ClippedShape]| -> bool {
+                    drives.iter().all(|(label, _)| {
+                        let Some((pill_rect, colors)) = painted_pill_for(shapes, label) else {
+                            return false;
+                        };
+                        colors == tokens.drive_pill && shapes.iter().any(|clipped| {
+                            matches!(
+                                &clipped.shape,
+                                egui::Shape::Rect(rect)
+                                    if rect.rect == pill_rect
+                                        && rect.fill == tokens.drive_pill.fill
+                                        && clipped.clip_rect.left() <= pill_rect.left() + 0.5
+                                        && clipped.clip_rect.right() >= pill_rect.right() - 0.5
+                                        && clipped.clip_rect.top() <= pill_rect.top() + 0.5
+                                        && clipped.clip_rect.bottom() >= pill_rect.bottom() - 0.5
+                            )
+                        })
+                    })
+                };
+
+                let mut shapes = run(vec![Event::PointerMoved(pointer)]);
+                for _ in 0..40 {
+                    if all_drives_visible(&shapes) {
+                        break;
+                    }
+                    shapes = run(vec![
+                        Event::PointerMoved(pointer),
+                        Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: Vec2::new(0.0, -40.0),
+                            phase: egui::TouchPhase::Move,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]);
+                }
+                shapes = run(vec![Event::PointerMoved(pointer)]);
+                assert!(
+                    all_drives_visible(&shapes),
+                    "{theme_setting:?} {width}x{height}: drive pills missing or clipped"
+                );
+                assert!(
+                    shapes.iter().any(|clipped| matches!(
+                        &clipped.shape,
+                        egui::Shape::Text(text) if text.galley.text() == "DRIVES"
+                    )),
+                    "{theme_setting:?} {width}x{height}: DRIVES heading missing"
+                );
+                for (label, expected_count) in drives {
+                    let (pill_rect, _) = painted_pill_for(&shapes, label)
+                        .unwrap_or_else(|| panic!("{theme_setting:?}: missing {label} drive pill"));
+                    let mut has_only = false;
+                    let mut has_count = false;
+                    for clipped in &shapes {
+                        let egui::Shape::Text(text) = &clipped.shape else {
+                            continue;
+                        };
+                        let rect = Rect::from_min_size(text.pos, text.galley.size());
+                        if (rect.center().y - pill_rect.center().y).abs() > 8.0 {
+                            continue;
+                        }
+                        has_only |= text.galley.text() == "Only";
+                        has_count |= text.galley.text() == expected_count;
+                    }
+                    assert!(
+                        has_only && has_count,
+                        "{theme_setting:?} {width}x{height}: {label} row missing count {expected_count} or Only"
+                    );
+                }
             }
         }
     }

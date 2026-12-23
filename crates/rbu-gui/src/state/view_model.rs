@@ -91,6 +91,15 @@ pub struct AppListModel {
     /// ignoring the source whitelist itself so the sidebar can offer every
     /// source with a meaningful count.
     source_counts: [usize; SOURCE_FILTERS.len()],
+    /// Resolved drive letter per catalog index, computed once per scan.
+    app_drives: Vec<Option<char>>,
+    /// Sorted unique drives present in the catalog, computed once per scan.
+    known_drives: Vec<char>,
+    /// Live per-drive counts under the current search/visibility filters,
+    /// ignoring the drive whitelist itself (matching `source_counts`).
+    drive_counts: [usize; 26],
+    /// Live known-size totals per drive under the same filters.
+    drive_bytes: [u64; 26],
     /// Pre-formatted size and date per app. Both are pure functions of the
     /// scan data, and the table repaints far more often than a scan lands, so
     /// the strings are built once with the haystacks instead of per row/frame.
@@ -141,6 +150,11 @@ impl AppListModel {
         self.startup_presence.clear();
         self.apply_persisted_notes();
         self.rebuild_haystacks();
+        self.app_drives = self.apps.iter().map(AppEntry::install_drive).collect();
+        let mut known_drives: Vec<char> = self.app_drives.iter().flatten().copied().collect();
+        known_drives.sort_unstable();
+        known_drives.dedup();
+        self.known_drives = known_drives;
         self.install_owners = InstallOwnerIndex::build(self.apps.iter().map(|app| {
             (
                 app.id.clone(),
@@ -442,6 +456,8 @@ impl AppListModel {
         let mut filtered = std::mem::take(&mut self.filtered_indices);
         filtered.clear();
         self.source_counts = [0; SOURCE_FILTERS.len()];
+        self.drive_counts = [0; 26];
+        self.drive_bytes = [0; 26];
         let mut sized_visible = 0usize;
         let mut visible_total_bytes = 0u64;
         for &index in &candidates {
@@ -451,10 +467,20 @@ impl AppListModel {
             if !self.search_matches_at(index, app) {
                 continue;
             }
+            let drive = self.app_drives.get(index).copied().flatten();
             if let Some(position) = source_filter_index(app.source) {
                 self.source_counts[position] += 1;
             }
+            if let Some(position) = drive.and_then(drive_index) {
+                self.drive_counts[position] += 1;
+                if let Some(bytes) = app.footprint_bytes() {
+                    self.drive_bytes[position] = self.drive_bytes[position].saturating_add(bytes);
+                }
+            }
             if !self.filters.sources.is_empty() && !self.filters.sources.contains(&app.source) {
+                continue;
+            }
+            if !self.filters.matches_drive(drive) {
                 continue;
             }
             filtered.push(index);
@@ -822,6 +848,25 @@ impl AppListModel {
         self.source_counts
     }
 
+    /// Detected catalog drives in ascending alphabetical order.
+    pub fn detected_drives(&self) -> &[char] {
+        &self.known_drives
+    }
+
+    pub fn drive_count(&self, drive: char) -> usize {
+        drive_index(drive)
+            .and_then(|index| self.drive_counts.get(index))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn drive_bytes(&self, drive: char) -> u64 {
+        drive_index(drive)
+            .and_then(|index| self.drive_bytes.get(index))
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub fn selected_count(&self) -> usize {
         self.selected.len()
     }
@@ -994,6 +1039,11 @@ pub fn format_size(bytes: Option<u64>) -> String {
     bytes.map_or_else(|| "—".into(), format_bytes)
 }
 
+fn drive_index(drive: char) -> Option<usize> {
+    let drive = drive.to_ascii_uppercase();
+    (drive.is_ascii_uppercase()).then(|| usize::from(drive as u8 - b'A'))
+}
+
 pub fn format_date(date: Option<Date>) -> String {
     date.map_or_else(
         || "—".into(),
@@ -1129,6 +1179,9 @@ pub fn force_ineligibility_label(reason: rbu_core::ForceIneligibility) -> &'stat
     use rbu_core::ForceIneligibility::*;
     match reason {
         Protected => "protected apps cannot be force-uninstalled",
+        WindowsComponent => {
+            "Windows features and updates are managed by Windows and cannot be force-uninstalled"
+        }
         SystemComponent => "system components are blocked",
         StoreAppX => "Store/AppX apps need the native uninstaller",
         LauncherGame => "game launcher-managed apps need their launcher",
@@ -1164,6 +1217,12 @@ mod tests {
 
     fn app(name: &str) -> AppEntry {
         AppEntry::new(name, name, AppSource::Registry)
+    }
+
+    fn app_on_drive(name: &str, drive: char) -> AppEntry {
+        let mut entry = app(name);
+        entry.install_location = Some(PathBuf::from(format!("{drive}:\\Apps\\{name}")));
+        entry
     }
 
     fn model() -> AppListModel {
@@ -1312,6 +1371,159 @@ mod tests {
         assert!(model.selected.contains("msi"));
         assert!(model.selected.contains("reg"));
         assert_eq!(model.selected_visible(), 2);
+    }
+
+    #[test]
+    fn drive_totals_follow_background_measurements() {
+        let mut model = AppListModel::default();
+        let mut app = app_on_drive("Alpha", 'D');
+        app.estimated_size_bytes = Some(1_000);
+        let id = app.id.clone();
+        model.set_apps(vec![app]);
+        assert_eq!(model.drive_bytes('D'), 1_000);
+        assert!(model.apply_storage(vec![(
+            id,
+            rbu_core::model::DiskUsage {
+                program: 4096,
+                ..Default::default()
+            }
+        )]));
+        assert_eq!(model.drive_bytes('D'), 4096);
+        assert_eq!(model.visible_total_bytes(), 4096);
+    }
+
+    #[test]
+    fn drive_filter_updates_rows_counts_totals_and_clears() {
+        use crate::state::filters::Filters;
+        use rbu_core::util::format_bytes;
+
+        let mut model = AppListModel::default();
+        let mut on_c = app_on_drive("Alpha", 'C');
+        on_c.estimated_size_bytes = Some(1_000);
+        let mut on_d = app_on_drive("Beta", 'D');
+        on_d.estimated_size_bytes = Some(2_500);
+        let on_d2 = app_on_drive("Gamma", 'D');
+        let unknown = app("Unknown");
+        model.set_apps(vec![on_c, on_d, on_d2, unknown]);
+
+        assert_eq!(model.detected_drives(), &['C', 'D']);
+        assert_eq!(model.drive_count('C'), 1);
+        assert_eq!(model.drive_count('D'), 2);
+        assert_eq!(model.drive_bytes('D'), 2_500);
+        assert_eq!(model.visible_count(), 4);
+
+        model.filters.toggle_drive('d');
+        model.recompute();
+        assert_eq!(model.filters.drives, vec!['D']);
+        assert_eq!(model.filters.active_count(), 1);
+        assert_eq!(model.visible_count(), 2);
+        assert_eq!(model.visible_total_bytes(), 2_500);
+        assert!(model
+            .filtered_indices
+            .iter()
+            .all(|index| model.apps[*index].install_drive() == Some('D')));
+        // Facet counts ignore the drive whitelist itself, like source counts.
+        assert_eq!(model.drive_count('C'), 1);
+        assert_eq!(model.drive_count('D'), 2);
+        assert_eq!(format_bytes(model.drive_bytes('D')), format_bytes(2_500));
+
+        model.filters.toggle_drive('C');
+        model.recompute();
+        assert_eq!(model.visible_count(), 3);
+        assert_eq!(model.filters.active_count(), 1);
+        assert!(model.row_index("Alpha").is_some());
+        assert!(model.row_index("Unknown").is_none());
+
+        // Clear filters resets drives with the other Filters fields.
+        model.filters = Filters::default();
+        model.recompute();
+        assert!(model.filters.drives.is_empty());
+        assert_eq!(model.filters.active_count(), 0);
+        assert_eq!(model.visible_count(), 4);
+        assert!(model.row_index("Unknown").is_some());
+    }
+
+    #[test]
+    fn drive_filter_toggle_after_search_invalidates_candidates_without_stale_rows() {
+        let mut model = AppListModel::default();
+        model.set_apps(vec![
+            app_on_drive("Alpha Tool", 'C'),
+            app_on_drive("Alpha Game", 'D'),
+            app_on_drive("Beta Game", 'D'),
+        ]);
+
+        model.set_search("alpha".into());
+        assert_eq!(model.visible_count(), 2);
+        assert_eq!(model.drive_count('C'), 1);
+        assert_eq!(model.drive_count('D'), 1);
+
+        model.filters.toggle_drive('D');
+        model.recompute();
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.row_app(0).unwrap().id, "Alpha Game");
+        assert_eq!(model.filters.active_count(), 1);
+
+        // Change the whitelist while the same search is active.
+        model.filters.toggle_drive('C');
+        model.filters.toggle_drive('D');
+        model.recompute();
+        assert_eq!(model.visible_count(), 1);
+        assert_eq!(model.row_app(0).unwrap().id, "Alpha Tool");
+        assert_eq!(model.drive_count('D'), 1);
+
+        // Clear the drive filter with the search still active.
+        model.filters.clear_drives();
+        model.recompute();
+        assert_eq!(model.visible_count(), 2);
+        assert!(model.row_index("Alpha Tool").is_some());
+        assert!(model.row_index("Alpha Game").is_some());
+        assert!(model.row_index("Beta Game").is_none());
+        assert_eq!(model.filters.active_count(), 0);
+    }
+
+    #[test]
+    fn windows_component_visibility_and_source_filters_invalidate_candidates() {
+        let mut model = AppListModel::default();
+        let mut feature = AppEntry::new("winfeature:NetFx3", "NetFx3", AppSource::WindowsFeature);
+        feature.is_system_component = true;
+        let mut update =
+            AppEntry::new("winupdate:KB5043076", "KB5043076", AppSource::WindowsUpdate);
+        update.is_system_component = true;
+        model.set_apps(vec![
+            AppEntry::new("regular", "Regular", AppSource::Registry),
+            feature,
+            update,
+        ]);
+        assert_eq!(model.visible_count(), 1);
+        let cached_version = model.candidate_data_version;
+        assert!(model.candidates_valid);
+
+        model.filters.show_windows_features = true;
+        model.recompute();
+        assert_eq!(model.visible_count(), 2);
+        assert_eq!(model.filters.active_count(), 1);
+        assert_eq!(model.candidate_data_version, cached_version);
+        assert!(model.candidates_valid);
+        assert!(model.is_visible_id("winfeature:NetFx3"));
+        assert!(!model.is_visible_id("winupdate:KB5043076"));
+
+        model.filters.show_windows_updates = true;
+        model.recompute();
+        assert_eq!(model.visible_count(), 3);
+        assert_eq!(model.filters.active_count(), 2);
+        assert!(model.is_visible_id("winupdate:KB5043076"));
+
+        model.filters.sources = vec![AppSource::WindowsUpdate];
+        model.recompute();
+        assert_eq!(model.visible_count(), 1);
+        assert!(model.is_visible_id("winupdate:KB5043076"));
+        assert!(!model.is_visible_id("winfeature:NetFx3"));
+        assert!(!model.is_visible_id("regular"));
+
+        model.filters.show_windows_updates = false;
+        model.recompute();
+        assert_eq!(model.visible_count(), 0);
+        assert_eq!(model.filters.active_count(), 2);
     }
 
     #[test]

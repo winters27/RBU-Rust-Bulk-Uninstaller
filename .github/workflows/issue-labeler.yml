@@ -1,0 +1,126 @@
+name: Issue Labeler
+
+on:
+  issues:
+    types: [opened, edited]
+
+permissions: {}
+
+concurrency:
+  group: issue-labeler-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Sync labels from issue form answers
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const sectionMaps = {
+              'cpu architecture': {
+                'x86-64 (64-bit intel/amd)': ['arch: x64'],
+                'arm64 (windows on arm)': ['arch: arm64'],
+              },
+              'install method': {
+                'inno setup installer': ['install: installer'],
+                'portable zip': ['install: portable'],
+                'scoop': ['install: scoop'],
+                'winget': ['install: winget'],
+                'rustyard': ['install: rustyard'],
+                'built from source': ['install: source'],
+              },
+              'affected area': {
+                'applications tab': ['area: apps'],
+                'startup tab': ['area: startup'],
+                'hidden tab': ['area: hidden'],
+                'bulk uninstall / leftovers': ['area: leftovers'],
+                'cli (rbu)': ['area: cli'],
+                'installer / self-update': ['area: updater'],
+              },
+              'target area': {
+                'gui': ['area: apps'],
+                'cli': ['area: cli'],
+                'core / providers': ['area: core'],
+                'installer / distribution': ['area: updater'],
+              },
+              'source / installer type': {
+                'inno setup': ['source: inno'],
+                'nsis': ['source: nsis'],
+                'msi / wix': ['source: msi'],
+                'squirrel / electron': ['source: electron'],
+                'chromium / edgewebview': ['source: chromium'],
+                'microsoft store / msix': ['source: msix'],
+                'scoop / winget / chocolatey': ['source: package-manager'],
+                'game launcher (steam / epic / gog / etc.)': ['source: game-launcher'],
+              },
+              'quirk type': {
+                'silent flag ignored / showed ui': ['quirk: silent-flag'],
+                'false-positive leftover or blocked key': ['quirk: false-positive'],
+                'wrong exit code / false failure': ['quirk: exit-code'],
+                'hung uninstaller': ['quirk: hung'],
+                'app not detected / duplicate entry': ['quirk: detection'],
+              },
+            };
+
+            const body = context.payload.issue?.body ?? '';
+            const sections = new Map();
+            let current = null;
+            let inFence = false;
+
+            for (const line of body.split(/\r?\n/)) {
+              if (/^\s*```/.test(line)) inFence = !inFence;
+              const match = !inFence && line.match(/^###\s+(.+?)\s*$/);
+              if (match) {
+                const heading = match[1].trim().toLowerCase();
+                if (!sections.has(heading)) sections.set(heading, []);
+                current = heading;
+              } else if (current) {
+                sections.get(current).push(line);
+              }
+            }
+
+            const normalize = (value) => value.replace(/\s+/g, ' ').trim().toLowerCase();
+            const desired = new Set();
+
+            for (const [heading, mapping] of Object.entries(sectionMaps)) {
+              const raw = sections.has(heading) ? sections.get(heading).join('\n') : '';
+              const answer = normalize(raw);
+              for (const label of mapping[answer] ?? []) desired.add(label);
+            }
+
+            const managedPrefixes = ['arch:', 'install:', 'area:', 'source:', 'quirk:'];
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const currentLabels = await github.paginate(github.rest.issues.listLabelsOnIssue, {
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            });
+            const currentManaged = new Set(
+              currentLabels
+                .map((label) => label.name)
+                .filter((name) => managedPrefixes.some((prefix) => name.startsWith(prefix))),
+            );
+            const toAdd = [...desired].filter((label) => !currentManaged.has(label)).sort();
+            const toRemove = [...currentManaged].filter((label) => !desired.has(label)).sort();
+
+            if (toAdd.length > 0) {
+              await github.rest.issues.addLabels({ owner, repo, issue_number, labels: toAdd });
+            }
+            for (const label of toRemove) {
+              try {
+                await github.rest.issues.removeLabel({ owner, repo, issue_number, name: label });
+              } catch (error) {
+                if (error.status !== 404) throw error;
+              }
+            }
+
+            core.info(
+              `Issue #${issue_number}: added [${toAdd.join(', ')}], removed [${toRemove.join(', ')}]`,
+            );

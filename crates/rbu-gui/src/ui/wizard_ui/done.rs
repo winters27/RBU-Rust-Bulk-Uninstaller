@@ -42,7 +42,7 @@ pub(super) fn show(
             .iter()
             .filter(|result| result.status == CleanupStatus::Cleaned)
             .count();
-        let scheduled = report.scheduled_for_reboot();
+        let scheduled = report.scheduled_on_reboot();
         let failed = report
             .results
             .iter()
@@ -84,7 +84,7 @@ pub(super) fn show(
             stat(&mut columns[1], "Recycled", recycled, Tone::Success);
             stat(
                 &mut columns[2],
-                "On reboot",
+                "Scheduled for reboot",
                 scheduled,
                 if scheduled > 0 {
                     Tone::Warning
@@ -103,6 +103,16 @@ pub(super) fn show(
                 },
             );
         });
+        if scheduled > 0 {
+            ui.add_space(6.0);
+            notice(
+                ui,
+                Tone::Warning,
+                &format!(
+                    "{scheduled} locked item(s) will be removed on the next restart. RBU will not reboot automatically."
+                ),
+            );
+        }
         if let Some(directory) = &report.backup_directory {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
@@ -149,7 +159,7 @@ pub(super) fn show(
                 ui.label(theme::semibold("Locked files can still be removed", 12.0));
                 ui.label(
                     RichText::new(format!(
-                        "{count} leftover(s) are held open by a running process, so Windows cannot delete them now. Scheduling them for deletion on the next reboot needs administrator rights and takes effect only after you restart."
+                        "{count} locked leftover(s) were skipped because a running process holds them open. Retry with \"Schedule locked items for deletion on reboot\" enabled as Administrator; Windows removes them only after the next restart."
                     ))
                     .size(11.0)
                     .color(tokens.text_muted),
@@ -159,7 +169,7 @@ pub(super) fn show(
                     notice(
                         ui,
                         Tone::Warning,
-                        "RBU is not elevated. Restart it as administrator to use this action.",
+                        "Requires Administrator privileges. Restart RBU as administrator to schedule these items for deletion on reboot.",
                     );
                 }
                 ui.add_space(6.0);
@@ -180,7 +190,7 @@ pub(super) fn show(
                                 .collect(),
                             backup_registry: false,
                             allow_risky: false,
-                            schedule_reboot_delete: true,
+                            delete_on_reboot: true,
                         })
                         .is_err()
                 {

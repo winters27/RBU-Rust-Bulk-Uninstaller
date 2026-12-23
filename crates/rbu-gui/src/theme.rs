@@ -6,7 +6,7 @@ use egui::{
     Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin,
     RichText, Stroke, TextStyle, ThemePreference, Ui, Vec2, Visuals,
 };
-use rbu_core::AppSource;
+use rbu_core::{AppSource, StartupScope, StartupSource};
 
 use crate::state::settings::ThemeSetting;
 
@@ -109,6 +109,19 @@ pub struct Tokens {
     pub source_ea: PillColors,
     pub source_ubisoft: PillColors,
     pub source_portable: PillColors,
+    pub source_windows_feature: PillColors,
+    pub source_windows_update: PillColors,
+    /// Categorical drive-filter pill used by the Applications sidebar.
+    pub drive_pill: PillColors,
+    // Dedicated Startup categorical pill triplets. Source and Scope identify
+    // what an entry is, so they stay outside the semantic status tones and
+    // remain calm, distinct categories in both themes.
+    pub startup_source_run: PillColors,
+    pub startup_source_run_once: PillColors,
+    pub startup_source_startup_folder: PillColors,
+    pub startup_source_scheduled_task: PillColors,
+    pub startup_scope_user: PillColors,
+    pub startup_scope_machine: PillColors,
 }
 
 impl Tokens {
@@ -132,6 +145,27 @@ impl Tokens {
                 border: self.badge_orphan_border,
                 text: self.badge_orphan_fg,
             },
+            AppSource::WindowsFeature => self.source_windows_feature,
+            AppSource::WindowsUpdate => self.source_windows_update,
+        }
+    }
+
+    /// Exhaustive Startup source-to-pill mapping, shared by the Startup table
+    /// and the Startup sidebar so both resolve the same triplet.
+    pub fn startup_source_pill(&self, source: StartupSource) -> PillColors {
+        match source {
+            StartupSource::Run => self.startup_source_run,
+            StartupSource::RunOnce => self.startup_source_run_once,
+            StartupSource::StartupFolder => self.startup_source_startup_folder,
+            StartupSource::ScheduledTask => self.startup_source_scheduled_task,
+        }
+    }
+
+    /// Exhaustive Startup scope-to-pill mapping (table and sidebar share it).
+    pub fn startup_scope_pill(&self, scope: StartupScope) -> PillColors {
+        match scope {
+            StartupScope::User => self.startup_scope_user,
+            StartupScope::Machine => self.startup_scope_machine,
         }
     }
 }
@@ -263,6 +297,51 @@ pub const LIGHT: Tokens = Tokens {
         border: Color32::from_rgb(232, 121, 249),
         text: Color32::from_rgb(134, 25, 143),
     },
+    source_windows_feature: PillColors {
+        fill: Color32::from_rgb(232, 245, 233),
+        border: Color32::from_rgb(67, 160, 71),
+        text: Color32::from_rgb(27, 94, 32),
+    },
+    source_windows_update: PillColors {
+        fill: Color32::from_rgb(255, 243, 224),
+        border: Color32::from_rgb(245, 158, 11),
+        text: Color32::from_rgb(146, 64, 14),
+    },
+    drive_pill: PillColors {
+        fill: Color32::from_rgb(236, 254, 255),
+        border: Color32::from_rgb(103, 232, 249),
+        text: Color32::from_rgb(21, 94, 117),
+    },
+    startup_source_run: PillColors {
+        fill: Color32::from_rgb(241, 245, 249),
+        border: Color32::from_rgb(148, 163, 184),
+        text: Color32::from_rgb(51, 65, 85),
+    },
+    startup_source_run_once: PillColors {
+        fill: Color32::from_rgb(255, 237, 213),
+        border: Color32::from_rgb(251, 146, 60),
+        text: Color32::from_rgb(154, 52, 18),
+    },
+    startup_source_startup_folder: PillColors {
+        fill: Color32::from_rgb(224, 242, 254),
+        border: Color32::from_rgb(56, 189, 248),
+        text: Color32::from_rgb(3, 105, 161),
+    },
+    startup_source_scheduled_task: PillColors {
+        fill: Color32::from_rgb(224, 231, 255),
+        border: Color32::from_rgb(129, 140, 248),
+        text: Color32::from_rgb(55, 48, 163),
+    },
+    startup_scope_user: PillColors {
+        fill: Color32::from_rgb(204, 251, 241),
+        border: Color32::from_rgb(45, 212, 191),
+        text: Color32::from_rgb(17, 94, 89),
+    },
+    startup_scope_machine: PillColors {
+        fill: Color32::from_rgb(243, 232, 255),
+        border: Color32::from_rgb(168, 85, 247),
+        text: Color32::from_rgb(107, 33, 168),
+    },
 };
 
 pub const DARK: Tokens = Tokens {
@@ -391,6 +470,51 @@ pub const DARK: Tokens = Tokens {
         fill: Color32::from_rgb(51, 25, 50),
         border: Color32::from_rgb(140, 59, 136),
         text: Color32::from_rgb(240, 171, 252),
+    },
+    source_windows_feature: PillColors {
+        fill: Color32::from_rgb(20, 48, 38),
+        border: Color32::from_rgb(52, 168, 120),
+        text: Color32::from_rgb(134, 239, 172),
+    },
+    source_windows_update: PillColors {
+        fill: Color32::from_rgb(56, 40, 20),
+        border: Color32::from_rgb(180, 120, 50),
+        text: Color32::from_rgb(253, 200, 120),
+    },
+    drive_pill: PillColors {
+        fill: Color32::from_rgb(18, 49, 62),
+        border: Color32::from_rgb(53, 134, 160),
+        text: Color32::from_rgb(165, 243, 252),
+    },
+    startup_source_run: PillColors {
+        fill: Color32::from_rgb(30, 37, 48),
+        border: Color32::from_rgb(59, 71, 88),
+        text: Color32::from_rgb(203, 213, 225),
+    },
+    startup_source_run_once: PillColors {
+        fill: Color32::from_rgb(49, 32, 24),
+        border: Color32::from_rgb(138, 82, 54),
+        text: Color32::from_rgb(253, 186, 116),
+    },
+    startup_source_startup_folder: PillColors {
+        fill: Color32::from_rgb(15, 41, 58),
+        border: Color32::from_rgb(43, 110, 148),
+        text: Color32::from_rgb(125, 211, 252),
+    },
+    startup_source_scheduled_task: PillColors {
+        fill: Color32::from_rgb(30, 31, 58),
+        border: Color32::from_rgb(79, 86, 166),
+        text: Color32::from_rgb(165, 180, 252),
+    },
+    startup_scope_user: PillColors {
+        fill: Color32::from_rgb(14, 45, 44),
+        border: Color32::from_rgb(36, 122, 117),
+        text: Color32::from_rgb(94, 234, 212),
+    },
+    startup_scope_machine: PillColors {
+        fill: Color32::from_rgb(41, 26, 58),
+        border: Color32::from_rgb(115, 66, 168),
+        text: Color32::from_rgb(216, 180, 254),
     },
 };
 
@@ -898,6 +1022,21 @@ pub fn accent(ui: &Ui) -> Color32 {
 
 pub fn accent_fill(ui: &Ui) -> Color32 {
     tokens(ui).accent
+}
+
+/// Disabled-row App links keep a muted accent rather than collapsing to gray,
+/// staying at or above 4.5:1 on `surface` in both themes.
+pub fn dimmed_accent_text(tokens: &Tokens) -> Color32 {
+    let [red, green, blue, _] = tokens.accent_text.to_srgba_unmultiplied();
+    let surface = tokens.surface;
+    let mix = |foreground: u8, background: u8| -> u8 {
+        ((u16::from(foreground) * 90 + u16::from(background) * 10 + 50) / 100) as u8
+    };
+    Color32::from_rgb(
+        mix(red, surface.r()),
+        mix(green, surface.g()),
+        mix(blue, surface.b()),
+    )
 }
 
 pub fn success(ui: &Ui) -> Color32 {
@@ -1829,6 +1968,8 @@ mod tests {
             AppSource::Ea,
             AppSource::Ubisoft,
             AppSource::Orphaned,
+            AppSource::WindowsFeature,
+            AppSource::WindowsUpdate,
         ];
         for (dark, palette) in [(false, &LIGHT), (true, &DARK)] {
             let label = if dark { "dark" } else { "light" };
@@ -1876,5 +2017,95 @@ mod tests {
         assert_eq!(LIGHT.boot_disabled, Color32::from_rgb(220, 38, 38));
         assert_eq!(DARK.boot_enabled, Color32::from_rgb(74, 222, 128));
         assert_eq!(DARK.boot_disabled, Color32::from_rgb(248, 113, 113));
+    }
+
+    #[test]
+    fn windows_component_source_pills_meet_wcag_aa_in_both_themes() {
+        for (dark, palette) in [(false, &LIGHT), (true, &DARK)] {
+            let label = if dark { "dark" } else { "light" };
+            for (name, source) in [
+                ("WindowsFeature", AppSource::WindowsFeature),
+                ("WindowsUpdate", AppSource::WindowsUpdate),
+            ] {
+                let pill = palette.source_pill(source);
+                assert_contrast(
+                    pill.text,
+                    pill.fill,
+                    4.5,
+                    &format!("{label} {name} Source pill text/fill"),
+                );
+                assert_ne!(pill.border, pill.fill, "{label} {name} border");
+                assert_eq!(
+                    palette.source_pill(source),
+                    if source == AppSource::WindowsFeature {
+                        palette.source_windows_feature
+                    } else {
+                        palette.source_windows_update
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn startup_source_and_scope_pills_meet_wcag_aa_in_both_themes() {
+        let sources = [
+            StartupSource::Run,
+            StartupSource::RunOnce,
+            StartupSource::StartupFolder,
+            StartupSource::ScheduledTask,
+        ];
+        let scopes = [StartupScope::User, StartupScope::Machine];
+        for (dark, palette) in [(false, &LIGHT), (true, &DARK)] {
+            let label = if dark { "dark" } else { "light" };
+            for source in sources {
+                let pill = palette.startup_source_pill(source);
+                assert_contrast(
+                    pill.text,
+                    pill.fill,
+                    4.5,
+                    &format!("{label} {source:?} Startup Source pill text/fill"),
+                );
+                assert_ne!(pill.border, pill.fill, "{label} {source:?} border");
+            }
+            for scope in scopes {
+                let pill = palette.startup_scope_pill(scope);
+                assert_contrast(
+                    pill.text,
+                    pill.fill,
+                    4.5,
+                    &format!("{label} {scope:?} Startup Scope pill text/fill"),
+                );
+                assert_ne!(pill.border, pill.fill, "{label} {scope:?} border");
+            }
+            assert_contrast(
+                dimmed_accent_text(palette),
+                palette.surface,
+                4.5,
+                &format!("{label} dimmed disabled App link"),
+            );
+            assert_ne!(
+                dimmed_accent_text(palette),
+                palette.accent_text,
+                "{label}: disabled App link must stay a dimmed accent, not identical"
+            );
+        }
+    }
+
+    #[test]
+    fn drive_pill_meets_wcag_aa_in_both_themes() {
+        for (dark, palette) in [(false, &LIGHT), (true, &DARK)] {
+            let label = if dark { "dark" } else { "light" };
+            assert_contrast(
+                palette.drive_pill.text,
+                palette.drive_pill.fill,
+                4.5,
+                &format!("{label} Drive pill text/fill"),
+            );
+            assert_ne!(
+                palette.drive_pill.border, palette.drive_pill.fill,
+                "{label} Drive pill border"
+            );
+        }
     }
 }

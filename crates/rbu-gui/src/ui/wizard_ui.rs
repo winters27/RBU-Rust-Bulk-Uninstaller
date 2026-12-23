@@ -192,7 +192,7 @@ pub(crate) fn show_with_icons(
             }
         });
     if review_leftovers {
-        leftovers::actions(ui, wizard, commands);
+        leftovers::actions(ui, wizard, commands, elevated);
     }
     if setup {
         ui.add_space(8.0);
@@ -752,6 +752,7 @@ mod tests {
             backup_directory: None,
             aborted: false,
             locked_paths: Vec::new(),
+            scheduled_on_reboot_paths: Vec::new(),
         };
 
         for theme_setting in THEMES {
@@ -804,6 +805,7 @@ mod tests {
                 backup_directory: None,
                 aborted: false,
                 locked_paths: vec![std::path::PathBuf::from(path)],
+                scheduled_on_reboot_paths: Vec::new(),
             });
 
             let dead = BTreeSet::new();
@@ -1041,6 +1043,7 @@ mod tests {
                 backup_directory: backup.clone(),
                 aborted: false,
                 locked_paths: Vec::new(),
+                scheduled_on_reboot_paths: Vec::new(),
             });
             let dead = BTreeSet::new();
             let (commands, _rx) = std::sync::mpsc::channel();
@@ -1054,6 +1057,50 @@ mod tests {
                 "backup button presence mismatch for {backup:?}: {labels:?}"
             );
         }
+    }
+
+    #[test]
+    fn done_renders_scheduled_for_reboot_badge_and_completion_notice() {
+        use crate::state::settings::ThemeSetting;
+        use crate::state::wizard::WizardState;
+        use crate::test_support::{paint, texts};
+        use rbu_core::{CleanupReport, CleanupResult, CleanupStatus, JunkKind};
+        use std::collections::BTreeSet;
+
+        let mut wizard = WizardState::default();
+        wizard.cleanup = Some(CleanupReport {
+            results: vec![CleanupResult {
+                candidate_id: "junk:locked".into(),
+                kind: JunkKind::InstallDirectory,
+                display: r"C:\Program Files\Demo".into(),
+                status: CleanupStatus::ScheduledOnReboot,
+                message: "locked; 2 path(s) scheduled for deletion on reboot".into(),
+            }],
+            scheduled_on_reboot_paths: vec![
+                std::path::PathBuf::from(r"C:\Program Files\Demo\demo.exe"),
+                std::path::PathBuf::from(r"C:\Program Files\Demo"),
+            ],
+            ..CleanupReport::default()
+        });
+        let dead = BTreeSet::new();
+        let (commands, _rx) = std::sync::mpsc::channel();
+        let shapes = paint(900.0, 700.0, ThemeSetting::Light, |ui| {
+            let _ = super::done::show(ui, &mut wizard, &commands, false, &dead);
+        });
+        let labels: Vec<String> = texts(&shapes).into_iter().map(|(label, _)| label).collect();
+        let joined = labels.join(" ");
+        assert!(
+            labels.iter().any(|label| label == "Scheduled for reboot"),
+            "the scheduled status badge must render: {labels:?}"
+        );
+        assert!(
+            joined.contains("1 locked item(s) will be removed on the next restart"),
+            "the completion notice must state how many items wait for restart: {labels:?}"
+        );
+        assert!(
+            joined.contains("RBU will not reboot automatically"),
+            "the notice must not imply an automatic reboot: {labels:?}"
+        );
     }
 
     #[test]

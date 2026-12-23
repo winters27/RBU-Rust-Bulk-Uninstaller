@@ -10,18 +10,12 @@ use crate::elevation::Win32Elevation;
 use crate::error::Win32Error;
 use crate::process::spawn_detached;
 
+pub use rbu_core::footprint::{
+    is_update_temp_entry, UPDATE_APPLY_PREFIX as APPLY_PREFIX, UPDATE_TEMP_PREFIX as TEMP_PREFIX,
+};
+
 /// How long the file swap waits for the old GUI to exit.
 pub const PORTABLE_WAIT_SECONDS: u32 = 60;
-
-/// Every updater staging entry RBU creates starts with this prefix.
-///
-/// The updater owns this namespace inside the private staging root:
-/// `rbu-update-<version>-<token>` download folders and
-/// `apply-<pid>-<token>.ps1` helpers. Anything else there is left alone.
-pub const TEMP_PREFIX: &str = "rbu-update-";
-
-/// Prefix of a file-swap PowerShell helper.
-pub const APPLY_PREFIX: &str = "apply-";
 
 /// How an installer must be started for the detected install scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,18 +122,6 @@ pub fn launch_installer_checked(
             Ok(None)
         }
     }
-}
-
-/// Whether a staging entry is updater-owned.
-///
-/// Strict prefix match: `rbu-update-old` and `apply-1-abc.ps1` match,
-/// `rbu-update`, `apply-` and `xrbu-update-1` do not.
-pub fn is_update_temp_entry(name: &str) -> bool {
-    let owned = |prefix: &str| {
-        name.strip_prefix(prefix)
-            .is_some_and(|rest| !rest.is_empty())
-    };
-    owned(TEMP_PREFIX) || owned(APPLY_PREFIX)
 }
 
 /// Remove leftover updater staging from earlier runs.
@@ -282,22 +264,57 @@ pub fn spawn_portable_update(
     relaunch_exe: Option<&Path>,
     pid: u32,
 ) -> Result<PathBuf, Win32Error> {
+    let script = portable_update_script(staged, target, relaunch_exe, pid);
+    let script_path = write_powershell_helper(&format!("{APPLY_PREFIX}{pid}"), &script)?;
+    spawn_powershell_helper(&script_path)?;
+    Ok(script_path)
+}
+
+/// The detached helper that removes an installer update's staging directory
+/// after Setup exits. The installer runs from that directory, so it cannot be
+/// removed before Setup releases the executable.
+pub fn installer_update_cleanup_script(staging: &Path) -> String {
+    format!(
+        r#"# RBU installer update cleanup helper.
+$ErrorActionPreference = 'SilentlyContinue'
+$staging = {staging}
+$deadline = [DateTime]::UtcNow.AddMinutes(30)
+Start-Sleep -Milliseconds 750
+while ([DateTime]::UtcNow -lt $deadline) {{
+    if (-not (Test-Path -LiteralPath $staging)) {{ break }}
+    Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not (Test-Path -LiteralPath $staging)) {{ break }}
+    Start-Sleep -Milliseconds 500
+}}
+Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+"#,
+        staging = ps_literal(staging),
+    )
+}
+
+/// Write and start the detached cleanup helper for an installer update.
+pub fn spawn_installer_update_cleanup(staging: &Path, pid: u32) -> Result<PathBuf, Win32Error> {
+    let script = installer_update_cleanup_script(staging);
+    let script_path = write_powershell_helper(&format!("{APPLY_PREFIX}{pid}"), &script)?;
+    spawn_powershell_helper(&script_path)?;
+    Ok(script_path)
+}
+
+fn write_powershell_helper(prefix: &str, script: &str) -> Result<PathBuf, Win32Error> {
     let root = rbu_core::staging::staging_root().ok_or_else(|| {
         Win32Error::Message("could not resolve %LOCALAPPDATA% for the updater script".into())
     })?;
-    let script = portable_update_script(staged, target, relaunch_exe, pid);
     // PowerShell 5.1 reads a BOM-less script as ANSI, which mangles non-ASCII
     // user names in the paths above.
     let mut body = Vec::with_capacity(script.len() + 3);
     body.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
     body.extend_from_slice(script.as_bytes());
-    let script_path = rbu_core::staging::write_new_staged_file(
-        &root,
-        &format!("{APPLY_PREFIX}{pid}"),
-        ".ps1",
-        &body,
-    )?;
+    Ok(rbu_core::staging::write_new_staged_file(
+        &root, prefix, ".ps1", &body,
+    )?)
+}
 
+fn spawn_powershell_helper(script_path: &Path) -> Result<(), Win32Error> {
     let program = powershell();
     let script_arg = script_path.as_os_str();
     let arguments: [&OsStr; 8] = [
@@ -311,7 +328,7 @@ pub fn spawn_portable_update(
         script_arg,
     ];
     spawn_detached(&program, &arguments)?;
-    Ok(script_path)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -376,6 +393,19 @@ mod tests {
         );
         assert!(script.contains(r"$target = 'C:\Temp\o''brien\rbu'"));
         assert!(!script.contains(r"'C:\Temp\o'brien\rbu'"));
+    }
+
+    #[test]
+    fn installer_cleanup_script_removes_only_the_staging_literal() {
+        let script = installer_update_cleanup_script(Path::new(
+            r"C:\Users\o'brien\AppData\Local\rbu\staging\rbu-update-0.6.2-deadbeef",
+        ));
+        assert!(script.contains(
+            r"$staging = 'C:\Users\o''brien\AppData\Local\rbu\staging\rbu-update-0.6.2-deadbeef'"
+        ));
+        assert!(script.contains("Remove-Item -LiteralPath $staging -Recurse -Force"));
+        assert!(script.contains("$MyInvocation.MyCommand.Path"));
+        assert!(!script.contains("rbu\\staging'"));
     }
 
     #[test]

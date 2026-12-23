@@ -1,8 +1,9 @@
-//! Review a loaded `.rbul` preset before applying its matched apps to the list.
-//! Applying only changes the GUI selection/view; it never starts an uninstall.
+//! Review a loaded `.rbul` preset or read-only `.bcul` list before applying its
+//! matched apps to the list. Applying only changes the GUI selection/view; it
+//! never starts an uninstall.
 
 use egui::{Align, Context, Id, Layout, RichText};
-use rbu_core::{AppEntry, PresetResolution, RbulPreset};
+use rbu_core::{AppEntry, BculIgnoredRule, BculImportResult, PresetResolution, RbulPreset};
 
 use crate::theme;
 use crate::ui::{modal, notice, primary_button, secondary_button, section_title, Tone};
@@ -20,6 +21,48 @@ pub struct PresetModalState {
 pub struct LoadedPreset {
     pub preset: RbulPreset,
     pub resolution: PresetResolution,
+    /// True when the review data came from a read-only `.bcul` import.
+    pub is_bcul: bool,
+    /// Command/unsupported `.bcul` rules that were safely skipped.
+    pub ignored_rules: Vec<BculIgnoredRule>,
+}
+
+impl LoadedPreset {
+    pub fn from_rbul(preset: RbulPreset, resolution: PresetResolution) -> Self {
+        Self {
+            preset,
+            resolution,
+            is_bcul: false,
+            ignored_rules: Vec::new(),
+        }
+    }
+
+    pub fn from_bcul(result: BculImportResult, apps: &[AppEntry], name: Option<String>) -> Self {
+        let selected: Vec<usize> = apps
+            .iter()
+            .enumerate()
+            .filter(|(_, app)| result.matched_ids.iter().any(|id| id == &app.id))
+            .map(|(index, _)| index)
+            .collect();
+        let resolution = PresetResolution {
+            explicit: selected.clone(),
+            matched: Vec::new(),
+            missing: result.unmatched_rules,
+            selected,
+        };
+        let preset = RbulPreset {
+            version: rbu_core::RBUL_VERSION,
+            name,
+            filters: Default::default(),
+            apps: Vec::new(),
+        };
+        Self {
+            preset,
+            resolution,
+            is_bcul: true,
+            ignored_rules: result.ignored_rules,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -28,9 +71,9 @@ pub struct PresetModalOutput {
 }
 
 impl PresetModalState {
-    pub fn open_loaded(&mut self, preset: RbulPreset, resolution: PresetResolution) {
+    pub fn open_loaded(&mut self, loaded: LoadedPreset) {
         self.open = true;
-        self.loaded = Some(LoadedPreset { preset, resolution });
+        self.loaded = Some(loaded);
     }
 
     pub fn close(&mut self) {
@@ -54,6 +97,7 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
     let mut cancel = false;
     let preset = &loaded.preset;
     let resolution = &loaded.resolution;
+    let is_bcul = loaded.is_bcul;
     let matched_names: Vec<String> = {
         let mut seen = std::collections::BTreeSet::new();
         resolution
@@ -83,15 +127,31 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
                 ui.label(RichText::new(name).size(12.0).color(tokens.text_muted));
                 ui.add_space(6.0);
             }
-            ui.label(
-                RichText::new(format!(
+            let summary = if is_bcul {
+                format!(
+                    "Bulk Crap Uninstaller list \u{00b7} {} matched installed app(s) \u{00b7} {} unmatched rule(s)",
+                    resolution.selected.len(),
+                    resolution.missing.len()
+                )
+            } else {
+                format!(
                     "{} app reference(s) in preset \u{00b7} {} matched installed app(s)",
                     preset.apps.len(),
                     resolution.selected.len()
-                ))
-                .size(12.0)
-                .color(tokens.text),
-            );
+                )
+            };
+            ui.label(RichText::new(summary).size(12.0).color(tokens.text));
+            if is_bcul && !loaded.ignored_rules.is_empty() {
+                ui.add_space(8.0);
+                notice(
+                    ui,
+                    Tone::Neutral,
+                    &format!(
+                        "{} unsupported or command-targeting rule(s) were safely ignored. RBU only uses its own freshly discovered uninstall commands.",
+                        loaded.ignored_rules.len()
+                    ),
+                );
+            }
             ui.add_space(8.0);
             if has_matches {
                 section_title(ui, "Matched apps");
@@ -112,7 +172,14 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
             }
             if !resolution.missing.is_empty() {
                 ui.add_space(8.0);
-                section_title(ui, "Missing from this PC");
+                section_title(
+                    ui,
+                    if is_bcul {
+                        "Unmatched rules"
+                    } else {
+                        "Missing from this PC"
+                    },
+                );
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical()
                     .id_salt("preset-missing-apps")
@@ -204,6 +271,8 @@ mod tests {
                 missing: vec!["Missing App".into()],
                 selected: vec![0],
             },
+            is_bcul: false,
+            ignored_rules: Vec::new(),
         }
     }
 
@@ -257,6 +326,72 @@ mod tests {
         });
         assert!(out.apply.is_none(), "opening the modal must not apply");
         assert!(state.open);
+    }
+
+    #[test]
+    fn bcul_import_renders_matched_count_unmatched_rules_and_ignored_notice() {
+        use crate::test_support::{paint, texts, THEMES};
+        use rbu_core::{BculIgnoredRule, BculImportResult};
+
+        for theme in THEMES {
+            let apps = vec![app("Alpha")];
+            let result = BculImportResult {
+                matched_ids: vec!["Alpha".into()],
+                unmatched_rules: (0..60)
+                    .map(|index| format!("Unmatched BCU rule With A Long Pattern {index:02}"))
+                    .collect(),
+                ignored_rules: vec![BculIgnoredRule {
+                    rule: "Dangerous".into(),
+                    reason: "UninstallString target skipped for safety".into(),
+                }],
+            };
+            let loaded = LoadedPreset::from_bcul(result, &apps, Some("devices.bcul".into()));
+            assert!(loaded.is_bcul);
+            assert_eq!(loaded.resolution.selected, vec![0]);
+            assert_eq!(loaded.resolution.missing.len(), 60);
+            let mut state = PresetModalState {
+                open: true,
+                loaded: Some(loaded),
+            };
+            let shapes = paint(960.0, 600.0, theme, |ui| {
+                let _ = show(ui.ctx(), &mut state, &apps);
+            });
+            let labels = texts(&shapes);
+            let all = labels
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for expected in [
+                "Bulk Crap Uninstaller list",
+                "1 matched installed app(s)",
+                "60 unmatched rule(s)",
+                "Unmatched rules",
+                "Alpha",
+                "Unmatched BCU rule With A Long Pattern 00",
+                "1 unsupported or command-targeting rule(s) were safely ignored",
+                "Apply preset",
+                "Cancel",
+            ] {
+                assert!(
+                    all.contains(expected),
+                    "{theme:?}: missing {expected:?} in {all:?}"
+                );
+            }
+            for expected in ["Apply preset", "Cancel"] {
+                let (_, rect) = labels
+                    .iter()
+                    .find(|(text, _)| text == expected)
+                    .unwrap_or_else(|| panic!("{theme:?}: missing footer button {expected:?}"));
+                assert!(
+                    rect.left() >= 0.0
+                        && rect.top() >= 0.0
+                        && rect.right() <= 960.0
+                        && rect.bottom() <= 600.0,
+                    "{theme:?}: {expected} escaped the viewport: {rect:?}"
+                );
+            }
+        }
     }
 
     #[test]

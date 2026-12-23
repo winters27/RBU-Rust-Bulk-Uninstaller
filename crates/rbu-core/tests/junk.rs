@@ -143,6 +143,31 @@ impl FileRemover for LockedRemover {
     }
 }
 
+/// Recycle Bin refuses the locked tree, but a permanent delete still succeeds.
+struct RecycleFailsPermanentSucceeds;
+
+impl FileRemover for RecycleFailsPermanentSucceeds {
+    fn remove(&self, path: &Path, mode: DeleteMode) -> Result<RemoveOutcome, RemoveError> {
+        match mode {
+            DeleteMode::RecycleBin => Err(RemoveError::new(
+                32,
+                "the process cannot access the file because it is being used by another process",
+            )),
+            DeleteMode::Permanent => {
+                let metadata = std::fs::metadata(path)
+                    .map_err(|error| RemoveError::new(0, error.to_string()))?;
+                if metadata.is_dir() {
+                    std::fs::remove_dir_all(path)
+                } else {
+                    std::fs::remove_file(path)
+                }
+                .map_err(|error| RemoveError::new(0, error.to_string()))?;
+                Ok(RemoveOutcome::PermanentlyDeleted)
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct TestRebootDeleter {
     scheduled: Mutex<Vec<PathBuf>>,
@@ -364,7 +389,7 @@ fn checked_branches_leave_unchecked_siblings_and_ancestors_intact() {
             paths.clone(),
             CleanupOptions {
                 reviewed_user_data: true,
-                schedule_reboot_delete: reboot,
+                delete_on_reboot: reboot,
                 ..CleanupOptions::default()
             },
         )
@@ -565,6 +590,34 @@ fn scanner_finds_reversible_leftovers_and_blocks_shared_installs() {
         .reasons
         .iter()
         .any(|reason| reason.contains("overlaps still-installed")));
+}
+
+#[test]
+fn scanner_skips_windows_features_and_updates_leftovers() {
+    let (_temp, paths, base_app, fs, registry, shortcuts, install) = fixture();
+    for source in [AppSource::WindowsFeature, AppSource::WindowsUpdate] {
+        let mut app = base_app.clone();
+        app.source = source;
+        app.install_location = Some(install.clone());
+        let scanner = JunkScanner::new(
+            fs.clone(),
+            registry.clone(),
+            shortcuts.clone(),
+            paths.clone(),
+        );
+        let report = scanner.scan(std::slice::from_ref(&app), &[]);
+        assert!(
+            report.candidates.is_empty(),
+            "{source:?} must never scan filesystem or registry leftovers"
+        );
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|failure| failure.message.contains("leftover scan skipped")),
+            "{source:?} must explain why the leftover scan was skipped"
+        );
+    }
 }
 
 #[test]
@@ -992,7 +1045,7 @@ fn locked_engine(
     paths: SystemPaths,
     registry: Arc<MockRegistry>,
     code: i32,
-    schedule_reboot_delete: bool,
+    delete_on_reboot: bool,
 ) -> (CleanupEngine, Arc<TestRebootDeleter>) {
     let deleter = Arc::new(TestRebootDeleter::default());
     let engine = CleanupEngine::new(
@@ -1004,7 +1057,7 @@ fn locked_engine(
         paths,
         CleanupOptions {
             backup_root: Some(temp.path().join("backup")),
-            schedule_reboot_delete,
+            delete_on_reboot,
             ..CleanupOptions::default()
         },
     )
@@ -1015,7 +1068,7 @@ fn locked_engine(
 #[test]
 fn reboot_scheduling_is_off_by_default() {
     assert!(
-        !CleanupOptions::default().schedule_reboot_delete,
+        !CleanupOptions::default().delete_on_reboot,
         "a default cleanup run must never queue a delete for the next reboot"
     );
 }
@@ -1029,8 +1082,8 @@ fn locked_leftovers_are_reported_but_not_scheduled_without_opt_in() {
 
     let cleaned = engine.run(&report.candidates, std::slice::from_ref(&app), &[]);
 
-    assert!(!cleaned.requires_reboot());
-    assert_eq!(cleaned.scheduled_for_reboot(), 0);
+    assert!(!cleaned.reboot_recommended());
+    assert_eq!(cleaned.scheduled_on_reboot(), 0);
     assert!(
         !cleaned.locked_paths.is_empty(),
         "permanent cleanup must still name what a lock kept alive"
@@ -1038,7 +1091,7 @@ fn locked_leftovers_are_reported_but_not_scheduled_without_opt_in() {
     assert!(cleaned
         .results
         .iter()
-        .all(|result| result.status != CleanupStatus::ScheduledForReboot));
+        .all(|result| result.status != CleanupStatus::ScheduledOnReboot));
     assert!(deleter.scheduled.lock().unwrap().is_empty());
 }
 
@@ -1054,14 +1107,28 @@ fn opting_in_schedules_locked_leftovers_depth_first() {
     let scheduled = cleaned
         .results
         .iter()
-        .filter(|result| result.status == CleanupStatus::ScheduledForReboot)
+        .filter(|result| result.status == CleanupStatus::ScheduledOnReboot)
         .count();
     assert!(
         scheduled > 0,
         "locked leftovers should be queued: {cleaned:?}"
     );
-    assert_eq!(cleaned.scheduled_for_reboot(), scheduled);
-    assert!(cleaned.requires_reboot());
+    assert_eq!(cleaned.scheduled_on_reboot(), scheduled);
+    assert!(cleaned.reboot_recommended());
+    assert!(cleaned
+        .results
+        .iter()
+        .filter(|result| result.status == CleanupStatus::ScheduledOnReboot)
+        .all(|result| result.status != CleanupStatus::Cleaned
+            && result.status != CleanupStatus::Failed));
+    let summary = cleaned.summary();
+    assert_eq!(summary.scheduled_on_reboot.count, scheduled);
+    assert!(summary.scheduled_on_reboot.reboot_recommended);
+    assert!(!summary.scheduled_on_reboot.paths.is_empty());
+    assert_eq!(
+        summary.scheduled_on_reboot.paths,
+        cleaned.scheduled_on_reboot_paths()
+    );
 
     let queued = deleter.scheduled.lock().unwrap();
     let position = |needle: &str| queued.iter().position(|path| path.ends_with(needle));
@@ -1083,7 +1150,7 @@ fn a_non_lock_failure_never_triggers_the_reboot_fallback() {
 
     let cleaned = engine.run(&report.candidates, std::slice::from_ref(&app), &[]);
 
-    assert!(!cleaned.requires_reboot());
+    assert!(!cleaned.reboot_recommended());
     assert!(cleaned.locked_paths.is_empty());
     assert!(deleter.scheduled.lock().unwrap().is_empty());
 }
@@ -1120,7 +1187,7 @@ fn a_safety_blocked_candidate_is_never_scheduled_for_reboot() {
 
     let cleaned = engine.run(&[candidate], std::slice::from_ref(&app), &[]);
 
-    assert!(!cleaned.requires_reboot());
+    assert!(!cleaned.reboot_recommended());
     assert!(
         cleaned
             .results
@@ -1150,7 +1217,7 @@ fn an_unelevated_process_reports_the_missing_administrator_rights() {
         paths,
         CleanupOptions {
             backup_root: Some(temp.path().join("backup")),
-            schedule_reboot_delete: true,
+            delete_on_reboot: true,
             ..CleanupOptions::default()
         },
     )
@@ -1158,13 +1225,14 @@ fn an_unelevated_process_reports_the_missing_administrator_rights() {
 
     let cleaned = engine.run(&report.candidates, std::slice::from_ref(&app), &[]);
 
-    assert!(!cleaned.requires_reboot());
+    assert!(!cleaned.reboot_recommended());
     assert!(
         cleaned
             .results
             .iter()
             .any(|result| result.status == CleanupStatus::Failed
-                && result.message.contains("administrator rights")),
+                && result.message
+                    == "Locked by another process — restart RBU as Administrator to schedule removal on next reboot"),
         "the typed elevation error must reach the user: {cleaned:?}"
     );
     assert!(deleter.scheduled.lock().unwrap().is_empty());
@@ -1368,4 +1436,165 @@ fn reviewed_registration_cleanup_is_narrow_and_aborts_on_backup_failure() {
     )
     .unwrap();
     assert!(text.contains("Capabilities") && !text.contains("Other"));
+}
+
+#[test]
+fn normal_deletion_succeeds_without_calling_the_reboot_scheduler() {
+    let (temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let scanner = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone());
+    let report = scanner.scan(std::slice::from_ref(&app), &[]);
+    let deleter = Arc::new(TestRebootDeleter::default());
+    let engine = CleanupEngine::new(
+        fs,
+        registry,
+        Arc::new(TestRegistryWriter::default()),
+        Arc::new(TestRemover::default()),
+        Arc::new(MemoryWriter::default()),
+        paths,
+        CleanupOptions {
+            backup_root: Some(temp.path().join("backup")),
+            delete_on_reboot: true,
+            ..CleanupOptions::default()
+        },
+    )
+    .with_reboot_deleter(deleter.clone());
+
+    let cleaned = engine.run(&report.candidates, std::slice::from_ref(&app), &[]);
+
+    assert!(!cleaned.reboot_recommended());
+    assert!(cleaned.results.iter().any(|result| matches!(
+        result.status,
+        CleanupStatus::Cleaned | CleanupStatus::Recycled
+    )));
+    assert_eq!(cleaned.summary().scheduled_on_reboot.count, 0);
+    assert!(deleter.scheduled.lock().unwrap().is_empty());
+}
+
+#[test]
+fn dry_run_never_calls_the_reboot_scheduler() {
+    let (temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let scanner = JunkScanner::new(fs, registry.clone(), shortcuts, paths.clone());
+    let report = scanner.scan(std::slice::from_ref(&app), &[]);
+    let deleter = Arc::new(TestRebootDeleter::default());
+    let engine = CleanupEngine::new(
+        Arc::new(RealFileSystem),
+        registry,
+        Arc::new(TestRegistryWriter::default()),
+        Arc::new(LockedRemover { code: 32 }),
+        Arc::new(MemoryWriter::default()),
+        paths,
+        CleanupOptions {
+            backup_root: Some(temp.path().join("backup")),
+            delete_on_reboot: true,
+            reviewed_user_data: true,
+            dry_run: true,
+            ..CleanupOptions::default()
+        },
+    )
+    .with_reboot_deleter(deleter.clone());
+
+    let cleaned = engine.run(&report.candidates, std::slice::from_ref(&app), &[]);
+
+    assert!(cleaned
+        .results
+        .iter()
+        .all(|result| result.status == CleanupStatus::DryRun));
+    assert!(!cleaned.reboot_recommended());
+    assert!(cleaned.scheduled_on_reboot_paths().is_empty());
+    assert!(deleter.scheduled.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_risky_candidate_without_opt_in_never_reaches_the_scheduler() {
+    let (temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let appdata = paths.appdata.as_ref().unwrap().join("Acme Editor");
+    std::fs::write(appdata.join("driver.sys"), b"sys").unwrap();
+    let scanner = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone());
+    let report = scanner.scan(std::slice::from_ref(&app), &[]);
+    let risky = report
+        .candidates
+        .iter()
+        .find(|candidate| candidate.kind == JunkKind::AppDataDirectory)
+        .expect("appdata candidate");
+    assert_eq!(risky.confidence, ConfidenceLevel::Bad);
+
+    let deleter = Arc::new(TestRebootDeleter::default());
+    let engine = CleanupEngine::new(
+        fs,
+        registry,
+        Arc::new(TestRegistryWriter::default()),
+        Arc::new(LockedRemover { code: 32 }),
+        Arc::new(MemoryWriter::default()),
+        paths,
+        CleanupOptions {
+            min_confidence: ConfidenceLevel::Bad,
+            allow_questionable: true,
+            reviewed_user_data: true,
+            allow_risky: false,
+            delete_on_reboot: true,
+            backup_root: Some(temp.path().join("backup")),
+            ..CleanupOptions::default()
+        },
+    )
+    .with_reboot_deleter(deleter.clone());
+
+    let cleaned = engine.run(std::slice::from_ref(risky), std::slice::from_ref(&app), &[]);
+
+    assert!(cleaned
+        .results
+        .iter()
+        .any(|result| result.status == CleanupStatus::Skipped
+            && result.message.contains("explicit unlock")));
+    assert!(!cleaned.reboot_recommended());
+    assert!(deleter.scheduled.lock().unwrap().is_empty());
+}
+
+#[test]
+fn directory_not_empty_lock_is_a_reboot_fallback_trigger() {
+    let (temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let scanner = JunkScanner::new(fs, registry.clone(), shortcuts, paths.clone());
+    let report = scanner.scan(std::slice::from_ref(&app), &[]);
+    let (engine, deleter) = locked_engine(&temp, paths, registry, 145, true);
+
+    let cleaned = engine.run(&report.candidates, std::slice::from_ref(&app), &[]);
+
+    assert!(cleaned.reboot_recommended());
+    assert!(cleaned
+        .results
+        .iter()
+        .any(|result| result.status == CleanupStatus::ScheduledOnReboot));
+    assert!(!deleter.scheduled.lock().unwrap().is_empty());
+}
+
+#[test]
+fn permanent_retry_runs_before_scheduling_for_reboot() {
+    let (temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let scanner = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone());
+    let report = scanner.scan(std::slice::from_ref(&app), &[]);
+    let deleter = Arc::new(TestRebootDeleter::default());
+    let engine = CleanupEngine::new(
+        fs,
+        registry,
+        Arc::new(TestRegistryWriter::default()),
+        Arc::new(RecycleFailsPermanentSucceeds),
+        Arc::new(MemoryWriter::default()),
+        paths,
+        CleanupOptions {
+            backup_root: Some(temp.path().join("backup")),
+            permanent_fallback: true,
+            delete_on_reboot: true,
+            ..CleanupOptions::default()
+        },
+    )
+    .with_reboot_deleter(deleter.clone());
+
+    let cleaned = engine.run(&report.candidates, std::slice::from_ref(&app), &[]);
+
+    assert!(cleaned
+        .results
+        .iter()
+        .any(|result| result.status == CleanupStatus::Cleaned
+            && result.message.contains("deleted permanently")));
+    assert!(!cleaned.reboot_recommended());
+    assert!(deleter.scheduled.lock().unwrap().is_empty());
 }

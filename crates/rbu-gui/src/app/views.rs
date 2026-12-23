@@ -90,6 +90,7 @@ impl RbuApp {
                     icons: &mut self.icons,
                     requests: &self.icon_service.requests,
                     commands: &self.command_tx,
+                    sidebar_collapsed: self.sidebar_collapsed,
                 };
                 let ctx = ui.ctx().clone();
                 ui::startup::show(ui, &mut self.startup, &mut context, &mut actions);
@@ -132,6 +133,10 @@ impl RbuApp {
                 }
                 ui::startup::StartupAction::Status(text) => self.set_status(text),
                 ui::startup::StartupAction::RestartAsAdmin => self.restart_elevated(),
+                ui::startup::StartupAction::ToggleSidebar => {
+                    self.sidebar_collapsed = !self.sidebar_collapsed;
+                    self.settings_dirty = true;
+                }
             }
         }
     }
@@ -453,6 +458,28 @@ impl RbuApp {
         }
     }
 
+    /// Collapsible left sidebar for the Startup tab, sharing the Applications
+    /// shell width, animation, persistence, and narrow-view inspector rule.
+    pub(super) fn startup_sidebar(&mut self, root: &mut egui::Ui) {
+        const TABLE_FLOOR_AND_GUTTERS: f32 = 480.0 + 24.0 + 24.0;
+        let inspector_active = self.startup.focused_entry().is_some();
+        let viewport_width = root.ctx().content_rect().width();
+        let force_collapsed = inspector_active
+            && viewport_width
+                < crate::state::settings::SIDEBAR_WIDTH_DEFAULT
+                    + crate::state::settings::INSPECTOR_WIDTH_MIN
+                    + TABLE_FLOOR_AND_GUTTERS;
+        if ui::startup::sidebar::show_panel(
+            root,
+            &mut self.startup,
+            &mut self.sidebar_width,
+            &mut self.sidebar_collapsed,
+            force_collapsed,
+        ) {
+            self.settings_dirty = true;
+        }
+    }
+
     pub(super) fn footprint(&mut self, root: &mut egui::Ui) {
         let tokens = *theme::tokens(root);
         let ctx = root.ctx().clone();
@@ -728,6 +755,7 @@ impl RbuApp {
                     icons: &mut self.icons,
                     requests: &self.icon_service.requests,
                     commands: &self.command_tx,
+                    sidebar_collapsed: self.sidebar_collapsed,
                 };
                 ui::startup::inspector::show(
                     ui,

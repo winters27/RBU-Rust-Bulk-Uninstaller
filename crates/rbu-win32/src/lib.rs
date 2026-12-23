@@ -20,6 +20,7 @@ pub mod known_folders;
 mod local_file;
 pub mod monitor;
 pub mod msi;
+pub mod optional_features;
 pub mod process;
 pub mod reboot;
 pub mod recycle;
@@ -32,6 +33,7 @@ pub mod signature;
 pub mod startup;
 pub mod storage;
 pub mod update;
+pub mod windows_update;
 
 mod winrt;
 
@@ -267,6 +269,7 @@ pub use icon::{IconImage, Win32IconExtractor};
 pub use known_folders::{desktop_directory, Win32KnownFolders};
 pub use monitor::{centered_position, primary_work_area, rect_is_on_any_monitor, ScreenRect};
 pub use msi::Win32MsiProducts;
+pub use optional_features::Win32OptionalFeatures;
 pub use process::{
     launch_disk_cleanup, spawn_detached, system32_executable, window_target_at,
     window_target_under_cursor, Win32ProcessLauncher, WindowTarget, WindowTargetError,
@@ -284,9 +287,10 @@ pub use signature::Win32SignatureVerifier;
 pub use startup::{scheduled_task_location, scheduled_task_scope, Win32StartupStore};
 pub use update::{
     cleanup_stale_update_temp, cleanup_stale_update_temp_in, installer_arguments, installer_launch,
-    launch_installer, launch_installer_checked, spawn_portable_update, InstallerLaunch,
-    StagingGuard, UpdateLaunchError,
+    launch_installer, launch_installer_checked, spawn_installer_update_cleanup,
+    spawn_portable_update, InstallerLaunch, StagingGuard, UpdateLaunchError,
 };
+pub use windows_update::Win32WindowsUpdates;
 
 pub fn double_click_interval() -> std::time::Duration {
     // SAFETY: GetDoubleClickTime only reads the current Windows mouse setting.

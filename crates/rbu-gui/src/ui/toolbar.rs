@@ -81,13 +81,35 @@ pub fn sidebar_search_field(
     hint: &str,
     focus: &mut bool,
 ) -> Response {
+    sidebar_search_field_with(
+        ui,
+        id,
+        text,
+        hint,
+        "Search apps, publishers…",
+        "Search apps…",
+        focus,
+    )
+}
+
+/// [`sidebar_search_field`] with caller-provided narrow-width fallbacks so a
+/// tab-specific placeholder never reverts to the Applications wording.
+pub fn sidebar_search_field_with(
+    ui: &mut Ui,
+    id: egui::Id,
+    text: &mut String,
+    full_hint: &str,
+    medium_hint: &str,
+    short_hint: &str,
+    focus: &mut bool,
+) -> Response {
     let width = ui.available_width().max(24.0);
     let hint = if width >= 202.0 {
-        hint
+        full_hint
     } else if width >= 165.0 {
-        "Search apps, publishers…"
+        medium_hint
     } else {
-        "Search apps…"
+        short_hint
     };
     let show_keycap = width >= 246.0;
     ui.scope(|ui| {
@@ -382,7 +404,7 @@ fn target_window_button(ui: &mut Ui, armed: bool, compact: bool) -> Response {
     response
 }
 
-fn sidebar_toggle_button(ui: &mut Ui, collapsed: bool) -> Response {
+pub(crate) fn sidebar_toggle_button(ui: &mut Ui, collapsed: bool) -> Response {
     let tokens = *theme::tokens(ui);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
     let label = if collapsed {

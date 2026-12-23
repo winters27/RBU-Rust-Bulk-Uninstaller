@@ -575,6 +575,24 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
         return;
     }
 
+    if app.source.requires_elevation() && !shared.deps.elevated && !shared.options.dry_run {
+        let label = match app.source {
+            AppSource::WindowsFeature => "Windows feature removal",
+            AppSource::WindowsUpdate => "Windows update removal",
+            _ => "This uninstall",
+        };
+        let result = result_for(
+            app,
+            QueueItemStatus::Skipped,
+            0,
+            Some(format!(
+                "{label} requires Administrator privileges: restart RBU as administrator"
+            )),
+        );
+        finish_result(shared, index, result);
+        return;
+    }
+
     if app.source == AppSource::AppX || app.installer_type == InstallerType::AppX {
         if let Err(message) = run_pre_hook(shared, app) {
             let result = pre_hook_failure_result(shared, app, message);

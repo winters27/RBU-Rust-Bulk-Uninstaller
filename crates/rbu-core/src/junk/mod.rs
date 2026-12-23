@@ -12,7 +12,10 @@ mod selection;
 pub use selection::{CleanupChoice, FolderSelection, Mark};
 
 pub use backup::{BackupEntry, BackupManifest, RegistryBackup};
-pub use cleanup::{CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus};
+pub use cleanup::{
+    CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus, CleanupSummary,
+    ScheduledOnRebootSummary,
+};
 pub use model::{JunkCandidate, JunkFailure, JunkKind, JunkReport};
 pub use reboot::{RebootScheduleFailure, RebootScheduleReport, RebootScheduler};
 
@@ -215,15 +218,38 @@ impl JunkScanner {
         let mut report = JunkReport::default();
         let mut candidates: BTreeMap<String, JunkCandidate> = BTreeMap::new();
         let safety = SafetyEngine::new(self.fs.as_ref(), &self.paths, remaining);
+        for app in uninstalled
+            .iter()
+            .filter(|app| app.source.skips_leftovers())
+        {
+            report.failures.push(JunkFailure {
+                label: app.display_name.clone(),
+                message: "leftover scan skipped: Windows features and updates are managed by Component Based Servicing".into(),
+            });
+        }
+        let filtered_storage;
+        let scannable = if uninstalled.iter().any(|app| app.source.skips_leftovers()) {
+            filtered_storage = uninstalled
+                .iter()
+                .filter(|app| !app.source.skips_leftovers())
+                .cloned()
+                .collect::<Vec<_>>();
+            filtered_storage.as_slice()
+        } else {
+            uninstalled
+        };
+        if scannable.is_empty() {
+            return report;
+        }
 
         for scanned in paths::collect(
             self.fs.as_ref(),
             self.shortcuts.as_ref(),
             &self.paths,
-            uninstalled,
+            scannable,
             &mut report.failures,
         ) {
-            let app = &uninstalled[scanned.app_index];
+            let app = &scannable[scanned.app_index];
             let mut contents = crate::safety::FolderPreview::default();
             let role = if scanned.kind == JunkKind::AppDataDirectory
                 && app.install_location.as_ref().is_some_and(|path| {
@@ -244,14 +270,14 @@ impl JunkScanner {
         }
 
         let mut registry_scanned =
-            registry::collect(self.registry.as_ref(), uninstalled, &mut report.failures);
+            registry::collect(self.registry.as_ref(), scannable, &mut report.failures);
         registry_scanned.extend(registry::collect_services(
             self.registry.as_ref(),
-            uninstalled,
+            scannable,
             &mut report.failures,
         ));
         for scanned in registry_scanned {
-            let app = &uninstalled[scanned.app_index];
+            let app = &scannable[scanned.app_index];
             let assessment = safety.assess_registry(app, &scanned.key, scanned.role);
             let mut candidate =
                 registry_candidate(app, scanned.kind, scanned.key, scanned.target, assessment);

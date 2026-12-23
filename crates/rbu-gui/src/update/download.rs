@@ -73,13 +73,15 @@ pub fn prepare(
     // pre-create it (or a junction) ahead of the download.
     let staging_root = rbu_core::staging::staging_root()
         .ok_or_else(|| failed("could not resolve %LOCALAPPDATA% for update staging"))?;
-    let temp_dir =
-        rbu_core::staging::create_staged_dir(&staging_root, &format!("rbu-update-{version}"))
-            .map_err(|error| {
-                failed(format!(
-                    "could not create the update staging folder: {error}"
-                ))
-            })?;
+    let temp_dir = rbu_core::staging::create_staged_dir(
+        &staging_root,
+        &format!("{}{version}", rbu_core::footprint::UPDATE_TEMP_PREFIX),
+    )
+    .map_err(|error| {
+        failed(format!(
+            "could not create the update staging folder: {error}"
+        ))
+    })?;
     // From here every `?`/early return drops the guard and removes the
     // staging directory; only the verified success path below disarms it.
     let staging_guard = StagingGuard::new(temp_dir.clone());

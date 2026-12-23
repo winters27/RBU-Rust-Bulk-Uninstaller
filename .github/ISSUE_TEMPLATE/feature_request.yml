@@ -1,0 +1,51 @@
+name: Feature request
+description: Suggest an improvement for RBU
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve RBU. Please search existing issues first and describe the problem or use case behind your idea.
+  - type: dropdown
+    id: target-area
+    attributes:
+      label: Target Area
+      options:
+        - GUI
+        - CLI
+        - Core / Providers
+        - Installer / Distribution
+    validations:
+      required: true
+  - type: textarea
+    id: problem-or-use-case
+    attributes:
+      label: Problem or Use Case
+      description: What are you trying to do, and what makes it difficult or impossible today?
+      placeholder: "Describe the workflow or problem..."
+    validations:
+      required: true
+  - type: textarea
+    id: proposed-solution
+    attributes:
+      label: Proposed Solution
+      description: Describe the behavior or interface you would like to see.
+      placeholder: "Describe your proposed change..."
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Optional. Describe any workarounds or alternative approaches you tried.
+      placeholder: "Describe alternatives or workarounds..."
+    validations:
+      required: false
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and did not find an existing request for this feature.
+          required: true

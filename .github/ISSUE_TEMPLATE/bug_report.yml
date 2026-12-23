@@ -1,43 +1,88 @@
 name: Bug report
 description: Report a problem with RBU
 title: "[Bug]: "
-labels:
-  - bug
+labels: ["bug", "triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for taking the time to report a bug. Please redact personal paths and other sensitive information before submitting.
+        Thanks for reporting a bug. Please search existing issues first and redact personal paths, usernames, and other sensitive information before submitting.
   - type: input
     id: rbu-version
     attributes:
-      label: RBU version
-      description: The version shown in the title bar or on the release page.
-      placeholder: "0.6.0"
+      label: RBU Version
+      description: Shown in the title bar or via `rbu --version`.
+      placeholder: "e.g., 0.6.2 (shown in the title bar or via rbu --version)"
+    validations:
+      required: true
+  - type: dropdown
+    id: cpu-architecture
+    attributes:
+      label: CPU Architecture
+      options:
+        - x86-64 (64-bit Intel/AMD)
+        - ARM64 (Windows on ARM)
+        - Not sure
     validations:
       required: true
   - type: input
     id: windows-version
     attributes:
-      label: Windows version and architecture
-      description: For example, Windows 11 24H2 (x64) or Windows 10 22H2 (x64).
-      placeholder: "Windows 11 24H2 (x64)"
+      label: Windows Version & Build
+      description: Include the Windows edition/release and build number.
+      placeholder: "e.g., Windows 11 24H2 (26100) — run winver"
     validations:
       required: true
   - type: dropdown
-    id: installation
+    id: install-method
     attributes:
-      label: Installation type
+      label: Install Method
       options:
-        - Installer
-        - Portable
+        - Inno Setup Installer
+        - Portable ZIP
+        - Scoop
+        - WinGet
+        - Rustyard
+        - Built from source
+    validations:
+      required: true
+  - type: dropdown
+    id: administrator
+    attributes:
+      label: Running as Administrator?
+      options:
+        - Yes (Elevated)
+        - No (Standard user)
+        - Tested both
+    validations:
+      required: true
+  - type: dropdown
+    id: affected-area
+    attributes:
+      label: Affected Area
+      options:
+        - Applications tab
+        - Startup tab
+        - Hidden tab
+        - Bulk Uninstall / Leftovers
+        - CLI (rbu)
+        - Installer / Self-Update
+        - Other
     validations:
       required: true
   - type: textarea
-    id: reproduction
+    id: what-happened
     attributes:
-      label: Reproduction steps
-      description: What did you do before the problem occurred?
+      label: What Happened?
+      description: Describe what actually happened, including any error message shown in the UI.
+      placeholder: "Describe the unexpected behavior..."
+    validations:
+      required: true
+  - type: textarea
+    id: steps-to-reproduce
+    attributes:
+      label: Steps to Reproduce
+      description: List the exact actions that trigger the problem.
       placeholder: |
         1. Open RBU
         2. Select ...
@@ -45,32 +90,20 @@ body:
     validations:
       required: true
   - type: textarea
-    id: expected
+    id: logs
     attributes:
-      label: Expected behavior
-      description: What did you expect to happen?
+      label: Logs, Error Output, or Screenshots
+      description: Optional. Attach screenshots or paste relevant log lines after redacting personal paths.
+      render: text
+      placeholder: "Paste logs or drag in screenshots here..."
     validations:
-      required: true
-  - type: textarea
-    id: actual
+      required: false
+  - type: checkboxes
+    id: checklist
     attributes:
-      label: Actual behavior
-      description: What happened instead? Include any error message shown in the UI.
-    validations:
-      required: true
-  - type: markdown
-    attributes:
-      value: |
-        <details>
-        <summary>How to capture debug logs</summary>
-
-        Run RBU from PowerShell with debug logging enabled:
-
-        ```powershell
-        $env:RUST_LOG = "rbu=debug"
-        .\rbu-gui.exe
-        ```
-
-        Reproduce the issue, then paste the relevant log lines into the Actual behavior field after redacting personal paths.
-
-        </details>
+      label: Checklist
+      options:
+        - label: I searched existing issues and did not find an existing report for this problem.
+          required: true
+        - label: I removed or redacted personal paths, usernames, tokens, and other sensitive data.
+          required: true

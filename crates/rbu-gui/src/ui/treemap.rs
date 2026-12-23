@@ -375,6 +375,7 @@ fn tone_index(app: &AppEntry) -> usize {
         | AppSource::Ubisoft => 3,
         AppSource::Winget | AppSource::Scoop | AppSource::Chocolatey => 4,
         AppSource::Orphaned => 5,
+        AppSource::WindowsFeature | AppSource::WindowsUpdate => 6,
     }
 }
 

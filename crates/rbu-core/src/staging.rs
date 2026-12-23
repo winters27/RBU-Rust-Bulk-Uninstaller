@@ -17,7 +17,7 @@ const CREATE_ATTEMPTS: u32 = 16;
 
 /// `%LOCALAPPDATA%\rbu\staging`, private to this user.
 pub fn staging_root() -> Option<PathBuf> {
-    crate::paths::rbu_local_dir().map(|root| root.join("staging"))
+    crate::footprint::staging_root()
 }
 
 /// Create and write a brand-new file whose name cannot be guessed in advance.

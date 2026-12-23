@@ -2,7 +2,26 @@
   <img src="assets/rbu-icon.svg" alt="RBU icon" width="112">
   <h1>RBU — Rust Bulk Uninstaller</h1>
   <p><strong>Bulk-uninstall Windows software, clean up leftovers, and keep your PC clean.</strong></p>
+  <p>
+    <a href="https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/latest"><img src="https://img.shields.io/badge/Download-Latest_Release-2ea44f?style=for-the-badge&amp;logo=github&amp;logoColor=white" alt="Download latest release"></a>
+    <a href="https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/blob/main/CHANGELOG.md"><img src="https://img.shields.io/badge/Docs-Changelog-0969da?style=for-the-badge&amp;logo=gitbook&amp;logoColor=white" alt="Changelog"></a>
+    <a href="https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/issues/new?template=bug_report.yml"><img src="https://img.shields.io/badge/Report-a_Bug-d73a4a?style=for-the-badge&amp;logo=github&amp;logoColor=white" alt="Report a bug"></a>
+    <a href="https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/issues/new?template=feature_request.yml"><img src="https://img.shields.io/badge/Request-a_Feature-a371f7?style=for-the-badge&amp;logo=github&amp;logoColor=white" alt="Request a feature"></a>
+  </p>
   <p>A fast, native Rust rewrite of Bulk Crap Uninstaller for Windows 10 and 11 (x64 &amp; Arm64).</p>
+  <p>
+    <a href="https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/latest"><img src="https://img.shields.io/github/v/release/5wi5wi/RBU-Rust-Bulk-Uninstaller?style=for-the-badge&amp;logo=github&amp;logoColor=white&amp;label=Latest%20Release" alt="Latest release"></a>
+    <a href="https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases"><img src="https://img.shields.io/github/downloads/5wi5wi/RBU-Rust-Bulk-Uninstaller/total?style=for-the-badge&amp;logo=github&amp;logoColor=white&amp;label=Downloads" alt="Total downloads"></a>
+    <a href="https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/5wi5wi/RBU-Rust-Bulk-Uninstaller/ci.yml?branch=main&amp;style=for-the-badge&amp;logo=githubactions&amp;logoColor=white&amp;label=CI" alt="CI build status"></a>
+    <a href="#installation"><img src="https://img.shields.io/badge/Platform-Windows%20x64%20%7C%20ARM64-0078D4?style=for-the-badge&amp;logo=windows11&amp;logoColor=white" alt="Platform: Windows x64 and ARM64"></a>
+    <a href="#license"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-3da639?style=for-the-badge&amp;logo=opensourceinitiative&amp;logoColor=white" alt="License: MIT or Apache-2.0"></a>
+    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Built_with-Rust-000000?style=for-the-badge&amp;logo=rust&amp;logoColor=white" alt="Built with Rust"></a>
+    <a href="https://rustyard.store/apps/rbu/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard" height="28"></a>
+  </p>
+  <!-- Pending listings: uncomment each line once the package is live.
+    <img src="https://img.shields.io/badge/Scoop-RBU-2f81f7?style=for-the-badge" alt="Scoop">
+    <img src="https://img.shields.io/badge/WinGet-RBU-0078D4?style=for-the-badge" alt="WinGet">
+  -->
 </div>
 
 ---
@@ -17,8 +36,6 @@ RBU is an independent, clean-room Rust rewrite of [Bulk Crap Uninstaller (BCU)](
 | Dark | Light |
 | --- | --- |
 | ![RBU v0.6.0 Dark Theme](assets/screenshot-dark.png) | ![RBU v0.6.0 Light Theme](assets/screenshot-light.png) |
-
-</details>
 
 ### RBU vs BCU comparison
 
@@ -54,6 +71,19 @@ Download the latest release from [GitHub Releases](https://github.com/5wi5wi/RBU
 
 > [!WARNING]
 > Release binaries are not code-signed yet, so Windows SmartScreen may warn on first run. Verify the download hash against `SHA256SUMS.txt` before proceeding.
+
+### Verify release provenance
+
+Release builds are attested with GitHub Artifact Attestations. Verify a downloaded `.zip` or `-setup.exe` asset against this repository:
+
+```bash
+gh attestation verify <file> -R 5wi5wi/RBU-Rust-Bulk-Uninstaller
+```
+
+### Uninstall & cleanup
+
+- **Inno Setup install:** Uninstall RBU from Windows Settings, or run the uninstaller with `/VERYSILENT /PURGEDATA` for a silent uninstall that also removes saved settings, history, logs, and `.reg` backups.
+- **Portable / Scoop:** `rbu self-clean --dry-run` previews removals. Run `rbu self-clean` to clear RBU caches and temp files, or `rbu self-clean --all --yes` to remove all saved RBU user data too.
 
 ## Quick Start
 
@@ -141,5 +171,7 @@ Binaries are written to `target\release\rbu-gui.exe` and `target\release\rbu.exe
 ```
 
 ---
+
+## License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

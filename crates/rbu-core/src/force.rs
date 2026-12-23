@@ -6,6 +6,7 @@ use crate::model::{AppEntry, AppSource, InstallerType};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForceIneligibility {
     Protected,
+    WindowsComponent,
     SystemComponent,
     StoreAppX,
     LauncherGame,
@@ -22,6 +23,9 @@ pub enum ForceIneligibility {
 pub fn force_eligibility(app: &AppEntry, is_protected: bool) -> Result<(), ForceIneligibility> {
     if is_protected {
         return Err(ForceIneligibility::Protected);
+    }
+    if app.source.is_windows_component() {
+        return Err(ForceIneligibility::WindowsComponent);
     }
     if app.is_system_component {
         return Err(ForceIneligibility::SystemComponent);
@@ -155,6 +159,19 @@ mod tests {
             assert_eq!(
                 force_eligibility(&entry, false),
                 Err(expected),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_features_and_updates_are_never_force_eligible() {
+        for source in [AppSource::WindowsFeature, AppSource::WindowsUpdate] {
+            let mut entry = app(source, InstallerType::Unknown, Some(r"C:\apps\test"));
+            entry.is_system_component = true;
+            assert_eq!(
+                force_eligibility(&entry, false),
+                Err(ForceIneligibility::WindowsComponent),
                 "{source:?}"
             );
         }

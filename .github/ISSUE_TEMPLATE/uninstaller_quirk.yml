@@ -1,42 +1,79 @@
 name: Uninstaller quirk
 description: Report a vendor uninstaller that behaved unexpectedly
 title: "[Uninstaller quirk]: "
-labels:
-  - uninstaller-quirk
+labels: ["uninstaller-quirk", "triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Use this form when a vendor uninstaller behaves unusually under RBU (for example, a silent flag is ignored, the wrong exit code is returned, or the app remains installed). Redact personal paths before submitting.
+        Use this form when a vendor uninstaller behaves unusually under RBU (for example, a silent flag is ignored, the wrong exit code is returned, or the app remains installed). Redact personal paths, usernames, and other sensitive information before submitting.
   - type: input
     id: app-name
     attributes:
-      label: App name
+      label: App Name
       placeholder: "Example App"
+    validations:
+      required: true
+  - type: input
+    id: app-publisher
+    attributes:
+      label: Publisher
+      placeholder: "Example Publisher"
     validations:
       required: true
   - type: input
     id: app-version
     attributes:
-      label: App version
+      label: App Version
       description: The version shown in the Applications table or the app's About dialog.
       placeholder: "1.2.3"
-  - type: input
-    id: app-source
+    validations:
+      required: false
+  - type: dropdown
+    id: source-installer-type
     attributes:
-      label: App source
-      description: For example, Registry, MSI, NSIS, Inno Setup, or Microsoft Store.
-      placeholder: "Registry / NSIS"
+      label: Source / Installer Type
+      options:
+        - Inno Setup
+        - NSIS
+        - MSI / WiX
+        - Squirrel / Electron
+        - Chromium / EdgeWebView
+        - Microsoft Store / MSIX
+        - Scoop / WinGet / Chocolatey
+        - Game Launcher (Steam / Epic / GOG / etc.)
+        - Other
     validations:
       required: true
-  - type: textarea
-    id: observed
+  - type: dropdown
+    id: cpu-architecture
     attributes:
-      label: Observed exit code and behavior
-      description: What exit code did RBU report, and what did the uninstaller actually do?
-      placeholder: |
-        Exit code: ...
-        Behavior: ...
+      label: CPU Architecture
+      options:
+        - x86-64 (64-bit Intel/AMD)
+        - ARM64 (Windows on ARM)
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: windows-version
+    attributes:
+      label: Windows Version & Build
+      description: Include the Windows edition/release and build number.
+      placeholder: "e.g., Windows 11 24H2 (26100) — run winver"
+    validations:
+      required: true
+  - type: dropdown
+    id: quirk-type
+    attributes:
+      label: Quirk Type
+      options:
+        - Silent flag ignored / showed UI
+        - False-positive leftover or blocked key
+        - Wrong exit code / false failure
+        - Hung uninstaller
+        - App not detected / duplicate entry
+        - Other
     validations:
       required: true
   - type: dropdown
@@ -51,11 +88,41 @@ body:
     validations:
       required: true
   - type: textarea
-    id: uninstall-command
+    id: observed
     attributes:
-      label: Uninstall command
-      description: Paste the command RBU ran (from the Inspector or log). Redact personal paths such as C:\Users\<name>.
+      label: Observed Exit Code & Behavior
+      description: What exit code did RBU report, and what did the uninstaller actually do?
+      placeholder: |
+        Exit code: ...
+        Behavior: ...
+    validations:
+      required: true
+  - type: textarea
+    id: uninstall-string
+    attributes:
+      label: Uninstall String / Command (Redacted)
+      description: Paste the command RBU ran (from the Inspector or log). Replace personal paths such as C:\Users\<name> with a placeholder.
       render: text
       placeholder: '"C:\Program Files\Example\unins000.exe" /S'
     validations:
       required: true
+  - type: textarea
+    id: registry-details
+    attributes:
+      label: Registry Key Details (Redacted)
+      description: Optional. Paste the uninstall registry key path and relevant values, with personal or device-identifying data removed.
+      render: text
+      placeholder: |
+        HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Example
+        DisplayName / DisplayVersion / UninstallString / QuietUninstallString / ...
+    validations:
+      required: false
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and did not find an existing report for this quirk.
+          required: true
+        - label: I removed or redacted personal paths, usernames, tokens, and other sensitive data.
+          required: true

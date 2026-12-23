@@ -452,6 +452,28 @@ pub fn exe_path_from_command(command: &str) -> Option<PathBuf> {
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
+/// Normalized ASCII drive letter for an absolute Windows drive path.
+///
+/// Accepts ordinary drive paths (`C:\...`, `d:/...`), optional surrounding
+/// quotes and Win32 namespace prefixes (`\\?\C:\...`, `\\.\C:\...`). Returns
+/// `None` for UNC, relative, drive-relative (`C:foo`), device/volume and empty
+/// paths.
+pub fn extract_drive_letter(path: &str) -> Option<char> {
+    let trimmed = path.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(trimmed)
+        .trim();
+    let path = strip_win32_namespace_borrowed(unquoted);
+    let bytes = path.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/'))
+    .then(|| (bytes[0] as char).to_ascii_uppercase())
+}
+
 /// Directory names that sit above every program on the machine.
 ///
 /// A vendor that reports one of these as its install location (a shared launcher
@@ -865,5 +887,37 @@ mod tests {
                 .map(|(id, _)| id),
             Some("a")
         );
+    }
+
+    #[test]
+    fn extract_drive_letter_normalizes_common_windows_paths() {
+        assert_eq!(
+            super::extract_drive_letter(r"C:\Program Files\Foo"),
+            Some('C')
+        );
+        assert_eq!(super::extract_drive_letter("d:/Games/Bar"), Some('D'));
+        assert_eq!(
+            super::extract_drive_letter(r#""D:\App\app.exe""#),
+            Some('D')
+        );
+        assert_eq!(
+            super::extract_drive_letter(r"\\?\C:\Program Files\Foo"),
+            Some('C')
+        );
+        assert_eq!(super::extract_drive_letter(r"\\.\e:\Tools"), Some('E'));
+    }
+
+    #[test]
+    fn extract_drive_letter_rejects_non_drive_paths() {
+        assert_eq!(super::extract_drive_letter(r"\\server\share\app"), None);
+        assert_eq!(super::extract_drive_letter(r"\\?\UNC\server\share"), None);
+        assert_eq!(super::extract_drive_letter(r"relative\app.exe"), None);
+        assert_eq!(super::extract_drive_letter("C:relative.exe"), None);
+        assert_eq!(
+            super::extract_drive_letter(r"\\?\Volume{abc}\app.exe"),
+            None
+        );
+        assert_eq!(super::extract_drive_letter(""), None);
+        assert_eq!(super::extract_drive_letter("   "), None);
     }
 }

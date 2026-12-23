@@ -12,6 +12,22 @@ fn edit_block_reason(entry: &StartupEntry, elevated: bool) -> Option<&'static st
     (entry.scope == StartupScope::Machine && !elevated).then_some(MACHINE_ELEVATION_REASON)
 }
 
+/// Connected status rail: green for a healthy enabled entry, amber for an
+/// enabled entry with a missing target, and no rail for a disabled entry.
+fn startup_rail_color(
+    entry: &StartupEntry,
+    warning: bool,
+    tokens: &theme::Tokens,
+) -> Option<egui::Color32> {
+    if !entry.enabled {
+        None
+    } else if warning {
+        Some(tokens.rail_warning)
+    } else {
+        Some(tokens.rail_success)
+    }
+}
+
 /// Optional startup columns for one table width. Narrowing a width only ever
 /// clears flags, so the sets stay strictly nested like the Applications set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,51 +95,65 @@ fn visible_columns(table_width: f32) -> Columns {
     columns
 }
 
-/// Per-column upper bounds that keep the adjustable columns inside the
-/// table while leaving the remainder column its minimum. The most recent
-/// painted widths stand in for the columns the table owns internally.
-fn column_caps(available: f32, last: &[f32], mins: &[f32], remainder: usize) -> Vec<f32> {
-    let count = mins.len();
-    let mut caps = vec![f32::INFINITY; count];
-    if last.len() != count || count == 0 || remainder >= count {
-        return caps;
-    }
-    let gaps = COLUMN_GAP * count.saturating_sub(1) as f32;
-    let target_fixed = available - gaps - mins[remainder];
-    let fixed_sum: f32 = last
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| *index != remainder)
-        .map(|(_, width)| *width)
-        .sum();
-    if fixed_sum <= target_fixed {
-        for (index, cap) in caps.iter_mut().enumerate() {
-            if index != remainder {
-                *cap = (target_fixed - (fixed_sum - last[index])).max(mins[index]);
-            }
-        }
-        return caps;
-    }
+/// Weighted column widths for one table width. Name stays bounded, secondary
+/// columns absorb a small share of slack, and Command gets the rest so long
+/// command lines are not unnecessarily truncated.
+#[derive(Clone, Copy, Debug)]
+struct ColumnWidths {
+    name: f32,
+    command: f32,
+    app: f32,
+    source: f32,
+    scope: f32,
+    status: f32,
+}
 
-    // The table shrank. Give back the overflow from the adjustable columns in
-    // proportion to the slack each one had, instead of resetting the layout.
-    let excess = fixed_sum - target_fixed;
-    let total_slack: f32 = (0..count)
-        .filter(|index| *index != remainder)
-        .map(|index| (last[index] - mins[index]).max(0.0))
-        .sum();
-    let ratio = if total_slack > 0.0 {
-        (excess / total_slack).min(1.0)
+fn column_widths(available: f32, columns: Columns) -> ColumnWidths {
+    let slack = (available - columns.min_width()).max(0.0);
+    let name = (NAME_MIN + slack * 0.26).min(NAME_MAX);
+    let app = if columns.app {
+        (APP_MIN + slack * 0.12).min(APP_MAX)
     } else {
-        1.0
+        0.0
     };
-    for (index, cap) in caps.iter_mut().enumerate() {
-        if index != remainder {
-            let slack = (last[index] - mins[index]).max(0.0);
-            *cap = (last[index] - slack * ratio).max(mins[index]);
+    let source = if columns.source {
+        (SOURCE_MIN + slack * 0.03).min(SOURCE_MAX)
+    } else {
+        0.0
+    };
+    let scope = if columns.scope {
+        (SCOPE_MIN + slack * 0.03).min(SCOPE_MAX)
+    } else {
+        0.0
+    };
+    let status = if columns.status {
+        (STATUS_MIN + slack * 0.04).min(STATUS_MAX)
+    } else {
+        0.0
+    };
+    let mut visible = 4;
+    let mut fixed = SELECT_WIDTH + ICON_WIDTH + name;
+    for (shown, width) in [
+        (columns.app, app),
+        (columns.source, source),
+        (columns.scope, scope),
+        (columns.status, status),
+    ] {
+        if shown {
+            visible += 1;
+            fixed += width;
         }
     }
-    caps
+    let gaps = COLUMN_GAP * (visible - 1) as f32;
+    let command = (available - fixed - gaps).max(COMMAND_MIN);
+    ColumnWidths {
+        name,
+        command,
+        app,
+        source,
+        scope,
+        status,
+    }
 }
 
 pub(super) fn table(
@@ -143,6 +173,7 @@ pub(super) fn table(
         selection,
         focused,
         scroll_to,
+        warnings,
     } = view;
     let owners = model.install_owners();
     let tokens = *theme::tokens(ui);
@@ -176,31 +207,9 @@ pub(super) fn table(
         // every divider stay off the rounded border.
         let table_rect = ui.max_rect();
         let available = ui.available_width();
-        let columns = visible_columns(available);
-        let ctx = ui.ctx().clone();
-        let width_state_id = egui::Id::new(("startup-table-column-widths", columns.mask()));
-        let last_widths: Vec<f32> = ui
-            .data(|data| data.get_temp::<Vec<f32>>(width_state_id))
-            .unwrap_or_default();
-        let mut mins = vec![SELECT_WIDTH, ICON_WIDTH, NAME_MIN, COMMAND_MIN];
-        for (visible, width) in [
-            (columns.app, APP_MIN),
-            (columns.source, SOURCE_MIN),
-            (columns.scope, SCOPE_MIN),
-            (columns.status, STATUS_MIN),
-        ] {
-            if visible {
-                mins.push(width);
-            }
-        }
-        let caps = column_caps(
-            available - ui.spacing().scroll.allocated_width(),
-            &last_widths,
-            &mins,
-            2,
-        );
-        let mut painted_widths = Vec::with_capacity(mins.len());
-        let mut column_index = 0;
+        let layout_width = (available - ui.spacing().scroll.allocated_width()).max(0.0);
+        let columns = visible_columns(layout_width);
+        let widths = column_widths(layout_width, columns);
         // Header band sits inside the card stroke; only its top corners round.
         ui.painter().rect_filled(
             Rect::from_min_size(table_rect.min, Vec2::new(table_rect.width(), HEADER_HEIGHT)),
@@ -218,62 +227,25 @@ pub(super) fn table(
         let mut builder = TableBuilder::new(ui)
             .id_salt(("startup-table", columns.mask()))
             .striped(false)
-            .resizable(true)
+            .resizable(false)
             .auto_shrink([false, false])
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
             .column(Column::exact(SELECT_WIDTH))
             .column(Column::exact(ICON_WIDTH))
-            // Name takes the leftover width so App names keep priority; Command
-            // is user-resizable but capped at COMMAND_MAX so a long command line
-            // can never crush the linked app/name columns.
-            .column(
-                Column::remainder()
-                    .at_least(NAME_MIN)
-                    .clip(true)
-                    .resizable(false),
-            )
-            .column(
-                Column::initial(COMMAND_MIN)
-                    .at_least(COMMAND_MIN)
-                    .at_most(caps[3].min(COMMAND_MAX))
-                    .clip(true),
-            );
-        column_index += 4;
+            .column(Column::exact(widths.name).clip(true))
+            .column(Column::exact(widths.command).clip(true));
         if columns.app {
-            builder = builder.column(
-                Column::initial(APP_MIN)
-                    .at_least(APP_MIN)
-                    .at_most(caps[column_index])
-                    .clip(true),
-            );
-            column_index += 1;
+            builder = builder.column(Column::exact(widths.app).clip(true));
         }
         if columns.source {
-            builder = builder.column(
-                Column::initial(SOURCE_MIN)
-                    .at_least(SOURCE_MIN)
-                    .at_most(caps[column_index])
-                    .clip(true),
-            );
-            column_index += 1;
+            builder = builder.column(Column::exact(widths.source).clip(true));
         }
         if columns.scope {
-            builder = builder.column(
-                Column::initial(SCOPE_MIN)
-                    .at_least(SCOPE_MIN)
-                    .at_most(caps[column_index])
-                    .clip(true),
-            );
-            column_index += 1;
+            builder = builder.column(Column::exact(widths.scope).clip(true));
         }
         if columns.status {
-            builder = builder.column(
-                Column::initial(STATUS_MIN)
-                    .at_least(STATUS_MIN)
-                    .at_most(caps[column_index])
-                    .clip(true),
-            );
+            builder = builder.column(Column::exact(widths.status).clip(true));
         }
         // `None` keeps a keyboard step from re-centering the view; only an
         // off-screen row scrolls.
@@ -283,7 +255,6 @@ pub(super) fn table(
         builder
             .header(HEADER_HEIGHT, |mut header| {
                 header.col(|ui| {
-                    painted_widths.push(ui.max_rect().width());
                     divider(ui, table_rect, &tokens);
                     pad_checkbox(ui);
                     let label = if all_selected {
@@ -299,12 +270,9 @@ pub(super) fn table(
                         }
                     }
                 });
-                header.col(|ui| {
-                    painted_widths.push(ui.max_rect().width());
-                });
+                header.col(|_ui| {});
                 for column in [StartupSortColumn::Name, StartupSortColumn::Command] {
                     header.col(|ui| {
-                        painted_widths.push(ui.max_rect().width());
                         if sortable_header(ui, column, sort) {
                             outcome.sort = Some(column);
                         }
@@ -312,7 +280,6 @@ pub(super) fn table(
                 }
                 if columns.app {
                     header.col(|ui| {
-                        painted_widths.push(ui.max_rect().width());
                         ui.label(
                             RichText::new("App")
                                 .font(egui::FontId::new(11.0, theme::semibold_family()))
@@ -328,7 +295,6 @@ pub(super) fn table(
                     };
                     if visible {
                         header.col(|ui| {
-                            painted_widths.push(ui.max_rect().width());
                             if sortable_header(ui, column, sort) {
                                 outcome.sort = Some(column);
                             }
@@ -337,16 +303,12 @@ pub(super) fn table(
                 }
                 if columns.status {
                     header.col(|ui| {
-                        painted_widths.push(ui.max_rect().width());
                         if sortable_header(ui, StartupSortColumn::Enabled, sort) {
                             outcome.sort = Some(StartupSortColumn::Enabled);
                         }
                     });
                 }
                 header_bottom = Some(header.response().rect.bottom());
-                ctx.data_mut(|data| {
-                    data.insert_temp(width_state_id, std::mem::take(&mut painted_widths));
-                });
             })
             .body(|body| {
                 body.rows(ROW_HEIGHT, indices.len(), |mut row| {
@@ -365,18 +327,53 @@ pub(super) fn table(
                     row.set_selected(focused == Some(id));
 
                     row.col(|ui| {
-                        divider(ui, table_rect, &tokens);
-                        let is_selected = selection.contains(id);
-                        if is_selected {
-                            // Inset 1px so the accent rail never covers the card
-                            // stroke; `accent_text` clears 3:1 in both themes.
-                            let rect = ui.max_rect();
-                            ui.painter().rect_filled(
-                                Rect::from_min_size(
-                                    egui::pos2(table_rect.left() + 1.0, rect.top()),
-                                    Vec2::new(3.0, rect.height()),
+                        let rect = ui.max_rect();
+                        let clip = ui.clip_rect();
+                        let viewport = Rect::from_min_max(
+                            egui::pos2(table_rect.left(), clip.top()),
+                            egui::pos2(table_rect.right(), clip.bottom()),
+                        );
+                        let row_painter = ui
+                            .ctx()
+                            .layer_painter(ui.layer_id())
+                            .with_clip_rect(viewport);
+                        let warning = warnings.contains(id);
+                        if entry.enabled {
+                            let tint = if warning {
+                                tokens.warning_soft
+                            } else {
+                                tokens.success_soft
+                            };
+                            row_painter.rect_filled(
+                                Rect::from_min_max(
+                                    egui::pos2(table_rect.left(), rect.top()),
+                                    egui::pos2(table_rect.right(), rect.bottom()),
                                 ),
                                 0.0,
+                                tint,
+                            );
+                        }
+                        divider(ui, table_rect, &tokens);
+                        if let Some(color) = startup_rail_color(entry, warning, &tokens) {
+                            row_painter.rect_filled(
+                                Rect::from_min_size(
+                                    egui::pos2(table_rect.left(), rect.top()),
+                                    Vec2::new(3.0, rect.height()),
+                                ),
+                                CornerRadius::ZERO,
+                                color,
+                            );
+                        }
+                        let is_selected = selection.contains(id);
+                        if is_selected {
+                            // Inset 5px beside the 3px status rail, matching
+                            // the Applications selection rail geometry.
+                            row_painter.rect_filled(
+                                Rect::from_min_size(
+                                    egui::pos2(table_rect.left() + 3.0 + 2.0, rect.top()),
+                                    Vec2::new(3.0, rect.height()),
+                                ),
+                                CornerRadius::ZERO,
                                 tokens.accent_text,
                             );
                         }
@@ -452,22 +449,20 @@ pub(super) fn table(
                     }
                     if columns.source {
                         row.col(|ui| {
-                            ui.label(
-                                RichText::new(source_label(entry.source))
-                                    .size(12.0)
-                                    .color(tokens.text_muted),
-                            )
-                            .on_hover_text(entry.source.label());
+                            crate::ui::table_pill_colored(
+                                ui,
+                                source_label(entry.source),
+                                tokens.startup_source_pill(entry.source),
+                                &format!("Startup source: {}", entry.source.label()),
+                            );
                         });
                     }
                     if columns.scope {
                         row.col(|ui| {
-                            ui.label(
-                                RichText::new(scope_label(entry.scope))
-                                    .size(12.0)
-                                    .color(tokens.text_muted),
-                            )
-                            .on_hover_text(
+                            crate::ui::table_pill_colored(
+                                ui,
+                                scope_label(entry.scope),
+                                tokens.startup_scope_pill(entry.scope),
                                 if entry.scope == StartupScope::Machine {
                                     "Applies to every user"
                                 } else {
@@ -646,7 +641,7 @@ fn quiet_text_button(ui: &mut Ui, label: RichText) -> egui::Response {
 fn owner_cell(ui: &mut Ui, name: &str, dim: bool) -> bool {
     let tokens = *theme::tokens(ui);
     let color = if dim {
-        tokens.text_faint
+        theme::dimmed_accent_text(&tokens)
     } else {
         tokens.accent_text
     };
@@ -824,6 +819,7 @@ mod tests {
         icons: IconCache,
         requests: mpsc::Sender<IconRequest>,
         _request_rx: Receiver<IconRequest>,
+        warnings: BTreeSet<String>,
         outcome: RowOutcome,
     }
 
@@ -832,6 +828,7 @@ mod tests {
             let ctx = egui::Context::default();
             crate::theme::install_fonts(&ctx);
             let (requests, _request_rx) = mpsc::channel();
+            let warnings = crate::state::startup::startup_warning_ids(&entries);
             Self {
                 ctx,
                 indices: (0..entries.len()).collect(),
@@ -842,6 +839,7 @@ mod tests {
                 icons: IconCache::default(),
                 requests,
                 _request_rx,
+                warnings,
                 outcome: RowOutcome::default(),
             }
         }
@@ -871,6 +869,7 @@ mod tests {
                 icons,
                 requests,
                 outcome,
+                warnings,
                 ..
             } = self;
             ctx.run_ui(input, |ui| {
@@ -886,6 +885,7 @@ mod tests {
                         selection,
                         focused: None,
                         scroll_to: None,
+                        warnings,
                     },
                     icons,
                     requests,
@@ -950,26 +950,26 @@ mod tests {
 
     #[test]
     fn visible_columns_drop_in_the_documented_order() {
-        // The full set fits the 936px central panel at the 960px window.
+        // The full set fits the 960px window even with the 240px sidebar open.
         assert_eq!(visible_columns(936.0), Columns::all());
         assert_eq!(visible_columns(Columns::all().min_width()), Columns::all());
         // Narrower widths drop App, Scope, Source, then Status; Name and Command
-        // are always visible. Larger Name/Command minimums move the thresholds up.
-        let at_820 = visible_columns(820.0);
-        assert!(!at_820.app && at_820.scope && at_820.source && at_820.status);
-        let at_716 = visible_columns(716.0);
-        assert!(!at_716.app && !at_716.scope && at_716.source && at_716.status);
-        let at_626 = visible_columns(626.0);
-        assert!(!at_626.app && !at_626.scope && !at_626.source && at_626.status);
-        let at_546 = visible_columns(546.0);
-        assert!(!at_546.app && !at_546.scope && !at_546.source && !at_546.status);
-        for width in [936.0, 820.0, 716.0, 626.0, 546.0, 492.0] {
+        // are always visible.
+        let at_600 = visible_columns(600.0);
+        assert!(!at_600.app && at_600.scope && at_600.source && at_600.status);
+        let at_530 = visible_columns(530.0);
+        assert!(!at_530.app && !at_530.scope && at_530.source && at_530.status);
+        let at_480 = visible_columns(480.0);
+        assert!(!at_480.app && !at_480.scope && !at_480.source && at_480.status);
+        let at_400 = visible_columns(400.0);
+        assert!(!at_400.app && !at_400.scope && !at_400.source && !at_400.status);
+        for width in [936.0, 600.0, 530.0, 480.0, 400.0, 356.0] {
             assert!(
                 visible_columns(width).min_width() <= width,
                 "columns do not fit {width}"
             );
         }
-        assert_eq!(visible_columns(492.0).min_width(), 492.0);
+        assert_eq!(visible_columns(356.0).min_width(), 356.0);
     }
 
     #[test]
@@ -1027,23 +1027,54 @@ mod tests {
     }
 
     #[test]
-    fn source_scope_and_status_never_paint_a_pill() {
-        let mut harness = Harness::new(vec![entry(), machine_entry()]);
-        let shapes = harness.run(Vec::new(), Modifiers::NONE, true);
-        // `badge` paints radius-9 pills; the startup cells are plain text
-        // plus a status dot, so no such shape may exist.
-        assert!(
-            rects_with_radius(&shapes, 9).is_empty(),
-            "startup cells must not paint pills"
-        );
-        let labels: Vec<String> = texts(&shapes).into_iter().map(|(label, _)| label).collect();
-        for expected in [
-            "Source", "Scope", "Status", "Enabled", "Run", "Task", "User", "Machine",
+    fn source_and_scope_paint_the_shared_compact_pills_in_both_themes() {
+        for theme_setting in [
+            crate::state::settings::ThemeSetting::Light,
+            crate::state::settings::ThemeSetting::Dark,
         ] {
-            assert!(
-                labels.iter().any(|label| label == expected),
-                "the table does not paint {expected:?}: {labels:?}"
+            let mut harness = Harness::new(vec![entry(), machine_entry()]);
+            let mut applied_theme = None;
+            let mut applied_dark = None;
+            theme::apply(
+                &harness.ctx,
+                theme_setting,
+                &mut applied_theme,
+                &mut applied_dark,
             );
+            let shapes = harness.run(Vec::new(), Modifiers::NONE, true);
+            let pills = rects_with_radius(&shapes, 9);
+            let tokens =
+                *theme::tokens_for(theme_setting == crate::state::settings::ThemeSetting::Dark);
+            for (label, expected) in [
+                ("Run", tokens.startup_source_pill(StartupSource::Run)),
+                (
+                    "Task",
+                    tokens.startup_source_pill(StartupSource::ScheduledTask),
+                ),
+                ("User", tokens.startup_scope_pill(StartupScope::User)),
+                ("Machine", tokens.startup_scope_pill(StartupScope::Machine)),
+            ] {
+                assert!(
+                    shapes.iter().any(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect) =>
+                            rect.fill == expected.fill
+                                && rect.corner_radius.nw == 9
+                                && (rect.rect.height() - 20.0).abs() < 0.1,
+                        _ => false,
+                    }),
+                    "{theme_setting:?}: missing {label} startup pill fill {:?} (pills: {pills:?})",
+                    expected.fill
+                );
+            }
+            let labels: Vec<String> = texts(&shapes).into_iter().map(|(label, _)| label).collect();
+            for expected in [
+                "Source", "Scope", "Status", "Enabled", "Run", "Task", "User", "Machine",
+            ] {
+                assert!(
+                    labels.iter().any(|label| label == expected),
+                    "the table does not paint {expected:?}: {labels:?}"
+                );
+            }
         }
     }
 
@@ -1125,5 +1156,188 @@ mod tests {
             mid_knob.x > off_knob.x && mid_knob.x < on_knob.x,
             "knob must slide between the ends: off={off_knob:?} mid={mid_knob:?} on={on_knob:?} init={on_knob_init:?}"
         );
+    }
+
+    #[test]
+    fn status_rails_and_row_tints_are_connected_and_warning_aware_in_both_themes() {
+        let exe = std::env::current_exe().expect("current exe");
+        let healthy = StartupEntry::new(
+            "Healthy",
+            format!("\"{}\" --autostart", exe.display()),
+            StartupSource::Run,
+            StartupScope::User,
+            true,
+            r"run:healthy",
+        );
+        let warning = StartupEntry::new(
+            "Missing target",
+            r"C:\__rbu_missing__\gone.exe",
+            StartupSource::RunOnce,
+            StartupScope::User,
+            true,
+            r"run_once:warning",
+        );
+        let disabled = StartupEntry::new(
+            "Off",
+            r"C:\__rbu_missing__\off.exe",
+            StartupSource::StartupFolder,
+            StartupScope::Machine,
+            false,
+            r"startup_folder:off",
+        );
+        for theme_setting in [
+            crate::state::settings::ThemeSetting::Light,
+            crate::state::settings::ThemeSetting::Dark,
+        ] {
+            let mut harness =
+                Harness::new(vec![healthy.clone(), warning.clone(), disabled.clone()]);
+            let mut applied_theme = None;
+            let mut applied_dark = None;
+            theme::apply(
+                &harness.ctx,
+                theme_setting,
+                &mut applied_theme,
+                &mut applied_dark,
+            );
+            let tokens =
+                *theme::tokens_for(theme_setting == crate::state::settings::ThemeSetting::Dark);
+            let shapes = harness.run(Vec::new(), Modifiers::NONE, true);
+            let rects: Vec<egui::epaint::RectShape> = shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) => Some(rect.clone()),
+                    _ => None,
+                })
+                .collect();
+            let rail_success = rects
+                .iter()
+                .filter(|rect| {
+                    rect.fill == tokens.rail_success
+                        && (rect.rect.width() - 3.0).abs() < 0.1
+                        && (rect.rect.height() - ROW_HEIGHT).abs() < 0.1
+                })
+                .collect::<Vec<_>>();
+            let rail_warning = rects
+                .iter()
+                .filter(|rect| {
+                    rect.fill == tokens.rail_warning
+                        && (rect.rect.width() - 3.0).abs() < 0.1
+                        && (rect.rect.height() - ROW_HEIGHT).abs() < 0.1
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(rail_success.len(), 1, "{theme_setting:?}: one green rail");
+            assert_eq!(rail_warning.len(), 1, "{theme_setting:?}: one amber rail");
+            for rail in [rail_success[0], rail_warning[0]] {
+                assert_eq!(
+                    rail.corner_radius,
+                    egui::CornerRadius::ZERO,
+                    "{theme_setting:?}: rails are square"
+                );
+            }
+            let tint_success = rects
+                .iter()
+                .filter(|rect| {
+                    rect.fill == tokens.success_soft
+                        && rect.rect.width() > 300.0
+                        && (rect.rect.height() - ROW_HEIGHT).abs() < 0.1
+                })
+                .collect::<Vec<_>>();
+            let tint_warning = rects
+                .iter()
+                .filter(|rect| {
+                    rect.fill == tokens.warning_soft
+                        && rect.rect.width() > 300.0
+                        && (rect.rect.height() - ROW_HEIGHT).abs() < 0.1
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(tint_success.len(), 1, "{theme_setting:?}: one green tint");
+            assert_eq!(tint_warning.len(), 1, "{theme_setting:?}: one amber tint");
+            assert!(
+                (rail_success[0].rect.top() - tint_success[0].rect.top()).abs() < 0.1,
+                "{theme_setting:?}: success rail spans its tinted row"
+            );
+            assert!(
+                (rail_warning[0].rect.top() - tint_warning[0].rect.top()).abs() < 0.1,
+                "{theme_setting:?}: warning rail spans its tinted row"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_app_link_stays_a_dimmed_accent_and_clickable_in_both_themes() {
+        use std::path::PathBuf;
+
+        let command = r"C:\__rbu_missing__\OwnerApp\off.exe";
+        let disabled = StartupEntry::new(
+            "Off",
+            command,
+            StartupSource::Run,
+            StartupScope::Machine,
+            false,
+            r"run:off",
+        );
+        for theme_setting in [
+            crate::state::settings::ThemeSetting::Light,
+            crate::state::settings::ThemeSetting::Dark,
+        ] {
+            let dark = theme_setting == crate::state::settings::ThemeSetting::Dark;
+            let tokens = *theme::tokens_for(dark);
+            let mut app =
+                rbu_core::AppEntry::new("app:owner", "OwnerApp", rbu_core::AppSource::Registry);
+            app.install_location = Some(PathBuf::from(r"C:\__rbu_missing__\OwnerApp"));
+            let mut model = AppListModel::default();
+            model.set_apps(vec![app]);
+            assert_eq!(
+                model.install_owners().owner_of_command(command),
+                Some(("app:owner", "OwnerApp"))
+            );
+            let mut harness = Harness::new(vec![disabled.clone()]);
+            harness.model = model;
+            let mut applied_theme = None;
+            let mut applied_dark = None;
+            theme::apply(
+                &harness.ctx,
+                theme_setting,
+                &mut applied_theme,
+                &mut applied_dark,
+            );
+            let shapes = harness.run(Vec::new(), Modifiers::NONE, true);
+            let link = shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "OwnerApp" => {
+                        let color = text
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map(|section| section.format.color)
+                            .unwrap_or(text.fallback_color);
+                        Some((
+                            egui::Rect::from_min_size(text.pos, text.galley.size()),
+                            color,
+                        ))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "disabled row still paints its App link: {:?}",
+                        texts(&shapes)
+                    )
+                });
+            assert_eq!(
+                link.1,
+                theme::dimmed_accent_text(&tokens),
+                "{theme_setting:?}: disabled App link keeps a dimmed accent"
+            );
+            assert_ne!(link.1, tokens.text_faint);
+            harness.click(link.0.center(), Modifiers::NONE, true);
+            assert_eq!(
+                harness.outcome.go_to_app.as_deref(),
+                Some("app:owner"),
+                "{theme_setting:?}: disabled App link stays clickable"
+            );
+        }
     }
 }

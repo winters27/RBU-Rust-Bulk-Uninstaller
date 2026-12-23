@@ -64,10 +64,7 @@ pub fn requires_elevation(app: &AppEntry) -> bool {
 /// Both frontends derive it the same way, so two runs never silently share a
 /// directory and a later run cannot overwrite an earlier backup.
 pub fn backup_directory(local_appdata: &Path, timestamp: u64) -> PathBuf {
-    local_appdata
-        .join("rbu")
-        .join("backups")
-        .join(format!("dead-registry-{timestamp}"))
+    crate::footprint::backups_root_in(local_appdata).join(format!("dead-registry-{timestamp}"))
 }
 
 /// Remove validated dead keys. Each key is backed up first; if its backup

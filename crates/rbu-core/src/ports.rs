@@ -412,9 +412,11 @@ impl RemoveError {
             ERROR_ACCESS_DENIED_CODE as u32,
             ERROR_SHARING_VIOLATION_CODE,
             ERROR_LOCK_VIOLATION_CODE,
+            ERROR_DIR_NOT_EMPTY_CODE,
             HRESULT_ERROR_ACCESS_DENIED,
             HRESULT_ERROR_SHARING_VIOLATION,
             HRESULT_ERROR_LOCK_VIOLATION,
+            HRESULT_ERROR_DIR_NOT_EMPTY,
             COPYENGINE_E_SHARING_VIOLATION,
         ]
         .contains(&(self.code as u32))
@@ -424,9 +426,11 @@ impl RemoveError {
 const ERROR_ACCESS_DENIED_CODE: i32 = 5;
 const ERROR_SHARING_VIOLATION_CODE: u32 = 32;
 const ERROR_LOCK_VIOLATION_CODE: u32 = 33;
+const ERROR_DIR_NOT_EMPTY_CODE: u32 = 145;
 const HRESULT_ERROR_ACCESS_DENIED: u32 = 0x8007_0005;
 const HRESULT_ERROR_SHARING_VIOLATION: u32 = 0x8007_0020;
 const HRESULT_ERROR_LOCK_VIOLATION: u32 = 0x8007_0021;
+const HRESULT_ERROR_DIR_NOT_EMPTY: u32 = 0x8007_0091;
 const COPYENGINE_E_SHARING_VIOLATION: u32 = 0x8027_0009;
 
 /// Deletes a file tree or returns it to the Recycle Bin.
@@ -438,7 +442,7 @@ pub trait FileRemover: Send + Sync {
 ///
 /// This is the last resort for a file a running process keeps open. Windows
 /// implements it with `MOVEFILE_DELAY_UNTIL_REBOOT`, which requires an
-/// administrator token, so [`RebootDeleteErrorKind::ElevationRequired`] is an
+/// administrator token, so [`RebootDeleteErrorKind::RequiresElevation`] is an
 /// expected outcome rather than a fault.
 pub trait RebootDeleter: Send + Sync {
     fn schedule(&self, path: &Path) -> Result<(), RebootDeleteError>;
@@ -448,15 +452,23 @@ pub trait RebootDeleter: Send + Sync {
 #[serde(rename_all = "snake_case")]
 pub enum RebootDeleteErrorKind {
     /// The process lacks the administrator token the API requires.
-    ElevationRequired,
+    RequiresElevation,
     /// A symlink or junction: deleting the link at boot would delete its target.
     ReparsePoint,
     /// A relative or otherwise ineligible path.
     InvalidPath,
     /// The tree is deeper or larger than a boot-time rename list may hold.
     TooLarge,
+    /// The path no longer exists when it is handed to the scheduler.
+    NotFound,
     /// Any other Win32 failure.
     Io,
+}
+
+impl RebootDeleteErrorKind {
+    /// Backwards-compatible spelling kept for existing callers.
+    #[allow(non_upper_case_globals)]
+    pub const ElevationRequired: Self = Self::RequiresElevation;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -478,14 +490,22 @@ impl RebootDeleteError {
 
     pub fn elevation_required() -> Self {
         Self::new(
-            RebootDeleteErrorKind::ElevationRequired,
+            RebootDeleteErrorKind::RequiresElevation,
             ERROR_ACCESS_DENIED_CODE,
-            "scheduling a delete on reboot needs administrator rights; restart RBU elevated",
+            "Locked by another process — restart RBU as Administrator to schedule removal on next reboot",
         )
     }
 
+    pub fn requires_elevation() -> Self {
+        Self::elevation_required()
+    }
+
+    pub fn not_found() -> Self {
+        Self::new(RebootDeleteErrorKind::NotFound, 2, "path no longer exists")
+    }
+
     pub fn is_elevation_required(&self) -> bool {
-        self.kind == RebootDeleteErrorKind::ElevationRequired
+        self.kind == RebootDeleteErrorKind::RequiresElevation
     }
 }
 
@@ -581,6 +601,38 @@ pub trait AppxPackageSource: Send + Sync {
     }
 }
 
+/// One Windows Optional Feature reported by `Win32_OptionalFeature` or a
+/// fixture. `enabled` mirrors `InstallState == 1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptionalFeatureInfo {
+    pub name: String,
+    pub caption: Option<String>,
+    pub enabled: bool,
+}
+
+/// Read-only source of Windows Optional Features.
+pub trait OptionalFeatureSource: Send + Sync {
+    fn features(&self) -> Result<Vec<OptionalFeatureInfo>, ProviderError>;
+}
+
+/// One installed Windows update candidate. `removable` is the platform's
+/// uninstallability verdict; permanent Servicing Stack Updates and base OS
+/// packages must arrive with `removable == false` or be filtered before this
+/// layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsUpdateInfo {
+    pub kb: String,
+    pub title: Option<String>,
+    pub classification: Option<String>,
+    pub install_date: Option<time::Date>,
+    pub removable: bool,
+}
+
+/// Read-only source of installed Windows updates.
+pub trait WindowsUpdateSource: Send + Sync {
+    fn updates(&self) -> Result<Vec<WindowsUpdateInfo>, ProviderError>;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ElevationError {
     #[error("elevation was cancelled or denied")]
@@ -659,9 +711,11 @@ mod tests {
             ERROR_ACCESS_DENIED_CODE,
             ERROR_SHARING_VIOLATION_CODE as i32,
             ERROR_LOCK_VIOLATION_CODE as i32,
+            ERROR_DIR_NOT_EMPTY_CODE as i32,
             HRESULT_ERROR_ACCESS_DENIED as i32,
             HRESULT_ERROR_SHARING_VIOLATION as i32,
             HRESULT_ERROR_LOCK_VIOLATION as i32,
+            HRESULT_ERROR_DIR_NOT_EMPTY as i32,
             COPYENGINE_E_SHARING_VIOLATION as i32,
         ];
         for code in sharing_codes {

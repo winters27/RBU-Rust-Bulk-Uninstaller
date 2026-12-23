@@ -54,23 +54,82 @@ impl StartupSort {
     }
 }
 
+/// Every Startup source in sidebar order. Shared by the sidebar rows and the
+/// table's source-pill lookup.
+pub const STARTUP_SOURCES: [StartupSource; 4] = [
+    StartupSource::Run,
+    StartupSource::RunOnce,
+    StartupSource::StartupFolder,
+    StartupSource::ScheduledTask,
+];
+
+pub fn startup_source_index(source: StartupSource) -> usize {
+    match source {
+        StartupSource::Run => 0,
+        StartupSource::RunOnce => 1,
+        StartupSource::StartupFolder => 2,
+        StartupSource::ScheduledTask => 3,
+    }
+}
+
+fn startup_source_bit(source: StartupSource) -> u8 {
+    1 << startup_source_index(source)
+}
+
 /// Quick-filter chips. `enabled` is `Some(true)` for the Enabled chip and
-/// `Some(false)` for Disabled; `scope` narrows to one startup scope.
+/// `Some(false)` for Disabled; `warnings_only` narrows to entries whose local
+/// startup target is missing; `scope` narrows to one startup scope; `sources`
+/// is a bitmask where zero means every source is included.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StartupFilters {
     pub enabled: Option<bool>,
+    pub warnings_only: bool,
     pub scope: Option<StartupScope>,
+    pub sources: u8,
 }
 
 impl StartupFilters {
     /// Active chips, for the "Clear filters" affordance.
     pub fn active_count(self) -> usize {
-        usize::from(self.enabled.is_some()) + usize::from(self.scope.is_some())
+        usize::from(self.enabled.is_some())
+            + usize::from(self.warnings_only)
+            + usize::from(self.scope.is_some())
+            + usize::from(self.sources != 0)
     }
 
     pub fn matches(self, entry: &StartupEntry) -> bool {
+        self.matches_with_warning(entry, false)
+    }
+
+    pub fn matches_with_warning(self, entry: &StartupEntry, warning: bool) -> bool {
         self.enabled.is_none_or(|enabled| entry.enabled == enabled)
+            && (!self.warnings_only || warning)
             && self.scope.is_none_or(|scope| entry.scope == scope)
+            && self.matches_source(entry.source)
+    }
+
+    pub fn matches_source(self, source: StartupSource) -> bool {
+        self.sources == 0 || self.sources & startup_source_bit(source) != 0
+    }
+
+    pub fn source_active(self, source: StartupSource) -> bool {
+        self.matches_source(source)
+    }
+
+    pub fn toggle_source(&mut self, source: StartupSource) {
+        self.sources ^= startup_source_bit(source);
+    }
+
+    pub fn clear_sources(&mut self) {
+        self.sources = 0;
+    }
+
+    pub fn only_source(&mut self, source: StartupSource) {
+        self.sources = startup_source_bit(source);
+    }
+
+    pub fn source_is_only(self, source: StartupSource) -> bool {
+        self.sources == startup_source_bit(source)
     }
 }
 
@@ -151,6 +210,87 @@ fn matches_search(entry: &StartupEntry, terms: &[String]) -> bool {
     terms.iter().all(|term| haystack.contains(term))
 }
 
+/// A Startup entry is flagged when its command names a filesystem target that
+/// does not exist on disk. Bare commands such as `rundll32.exe` or shell
+/// indirections are left alone because their target is resolved elsewhere.
+pub fn entry_has_warning(entry: &StartupEntry) -> bool {
+    if entry.missing_target.is_some() {
+        return true;
+    }
+    if entry.launch_path.is_some() {
+        return false;
+    }
+    let command = entry.command.trim();
+    if command.is_empty() {
+        return true;
+    }
+    rbu_core::util::exe_path_from_command(command)
+        .is_some_and(|path| path.is_absolute() && rbu_win32::startup::confirmed_missing(&path))
+}
+
+/// Ids of entries whose local startup target is missing.
+pub fn startup_warning_ids(entries: &[StartupEntry]) -> BTreeSet<String> {
+    entries
+        .iter()
+        .filter(|entry| entry_has_warning(entry))
+        .map(|entry| entry.id.clone())
+        .collect()
+}
+
+/// Facet counts for the Startup sidebar, each computed while ignoring its own
+/// filter group so toggling one facet never zeroes its siblings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StartupSidebarCounts {
+    pub enabled: usize,
+    pub disabled: usize,
+    pub warnings: usize,
+    pub user: usize,
+    pub machine: usize,
+    pub sources: [usize; 4],
+}
+
+pub fn sidebar_counts(
+    entries: &[StartupEntry],
+    query: &str,
+    filters: StartupFilters,
+    warnings: &BTreeSet<String>,
+) -> StartupSidebarCounts {
+    let terms = search_terms(query);
+    let mut counts = StartupSidebarCounts::default();
+    for entry in entries {
+        if !matches_search(entry, &terms) {
+            continue;
+        }
+        let warning = warnings.contains(&entry.id);
+        let status_ok = filters
+            .enabled
+            .is_none_or(|enabled| entry.enabled == enabled)
+            && (!filters.warnings_only || warning);
+        let scope_ok = filters.scope.is_none_or(|scope| entry.scope == scope);
+        let source_ok = filters.matches_source(entry.source);
+        if scope_ok && source_ok {
+            if entry.enabled {
+                counts.enabled += 1;
+            } else {
+                counts.disabled += 1;
+            }
+            if warning {
+                counts.warnings += 1;
+            }
+        }
+        if status_ok && source_ok {
+            match entry.scope {
+                StartupScope::User => counts.user += 1,
+                StartupScope::Machine => counts.machine += 1,
+            }
+        }
+        if status_ok && scope_ok {
+            counts.sources[startup_source_index(entry.source)] += 1;
+        }
+    }
+    counts
+}
+
 /// Filtered, then sorted, row indices for one query/chip/sort combination.
 pub fn view_indices(
     entries: &[StartupEntry],
@@ -158,11 +298,23 @@ pub fn view_indices(
     filters: StartupFilters,
     sort: StartupSort,
 ) -> Vec<usize> {
+    view_indices_with_warnings(entries, query, filters, sort, &BTreeSet::new())
+}
+
+/// [`view_indices`] with the listing's per-entry warning flags applied.
+pub fn view_indices_with_warnings(
+    entries: &[StartupEntry],
+    query: &str,
+    filters: StartupFilters,
+    sort: StartupSort,
+    warnings: &BTreeSet<String>,
+) -> Vec<usize> {
     let terms = search_terms(query);
     let mut indices: Vec<usize> = (0..entries.len())
         .filter(|index| {
             let entry = &entries[*index];
-            filters.matches(entry) && matches_search(entry, &terms)
+            filters.matches_with_warning(entry, warnings.contains(&entry.id))
+                && matches_search(entry, &terms)
         })
         .collect();
     sort_indices(entries, &mut indices, sort);
@@ -433,6 +585,7 @@ impl StartupView {
         query: &str,
         filters: StartupFilters,
         sort: StartupSort,
+        warnings: &BTreeSet<String>,
     ) -> bool {
         let key = StartupViewKey {
             revision,
@@ -443,7 +596,7 @@ impl StartupView {
         if self.key.as_ref() == Some(&key) {
             return false;
         }
-        self.indices = view_indices(entries, query, filters, sort);
+        self.indices = view_indices_with_warnings(entries, query, filters, sort, warnings);
         self.key = Some(key);
         true
     }
@@ -674,21 +827,22 @@ mod tests {
         let disabled_machine = StartupFilters {
             enabled: Some(false),
             scope: Some(StartupScope::Machine),
+            ..StartupFilters::default()
         };
         assert_eq!(disabled_machine.active_count(), 2);
         let rows = view_indices(&entries, "", disabled_machine, StartupSort::default());
         assert_eq!(names(&entries, &rows), vec!["alpha"]);
 
         let user_scope = StartupFilters {
-            enabled: None,
             scope: Some(StartupScope::User),
+            ..StartupFilters::default()
         };
         let rows = view_indices(&entries, "", user_scope, StartupSort::default());
         assert_eq!(names(&entries, &rows), vec!["beta", "zeta"]);
 
         let machine_scope = StartupFilters {
-            enabled: None,
             scope: Some(StartupScope::Machine),
+            ..StartupFilters::default()
         };
         let rows = view_indices(&entries, "", machine_scope, StartupSort::default());
         assert_eq!(names(&entries, &rows), vec!["alpha", "alpha"]);
@@ -762,7 +916,8 @@ mod tests {
             &entries,
             "",
             StartupFilters::default(),
-            StartupSort::default()
+            StartupSort::default(),
+            &std::collections::BTreeSet::new()
         ));
         assert_eq!(view.indices().len(), 4);
         // Repeated repaints with identical inputs do no work.
@@ -771,14 +926,16 @@ mod tests {
             &entries,
             "",
             StartupFilters::default(),
-            StartupSort::default()
+            StartupSort::default(),
+            &std::collections::BTreeSet::new()
         ));
         assert!(!view.sync(
             1,
             &entries,
             "",
             StartupFilters::default(),
-            StartupSort::default()
+            StartupSort::default(),
+            &std::collections::BTreeSet::new()
         ));
 
         // A refresh bumps the revision even when the query and chips are unchanged.
@@ -787,14 +944,16 @@ mod tests {
             &entries,
             "",
             StartupFilters::default(),
-            StartupSort::default()
+            StartupSort::default(),
+            &std::collections::BTreeSet::new()
         ));
         assert!(view.sync(
             2,
             &entries,
             "zeta",
             StartupFilters::default(),
-            StartupSort::default()
+            StartupSort::default(),
+            &std::collections::BTreeSet::new()
         ));
         assert_eq!(view.indices().len(), 1);
 
@@ -802,12 +961,33 @@ mod tests {
             enabled: Some(false),
             ..StartupFilters::default()
         };
-        assert!(view.sync(2, &entries, "zeta", disabled, StartupSort::default()));
+        assert!(view.sync(
+            2,
+            &entries,
+            "zeta",
+            disabled,
+            StartupSort::default(),
+            &std::collections::BTreeSet::new()
+        ));
 
         let mut sort = StartupSort::default();
         sort.toggle(StartupSortColumn::Name);
-        assert!(view.sync(2, &entries, "zeta", disabled, sort));
-        assert!(!view.sync(2, &entries, "zeta", disabled, sort));
+        assert!(view.sync(
+            2,
+            &entries,
+            "zeta",
+            disabled,
+            sort,
+            &std::collections::BTreeSet::new()
+        ));
+        assert!(!view.sync(
+            2,
+            &entries,
+            "zeta",
+            disabled,
+            sort,
+            &std::collections::BTreeSet::new()
+        ));
     }
 
     fn pick(visible: &[String], rows: &[usize]) -> Vec<String> {

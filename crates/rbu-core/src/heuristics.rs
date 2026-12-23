@@ -338,6 +338,8 @@ fn source_installer_type(source: AppSource) -> Option<InstallerType> {
         | AppSource::Gog
         | AppSource::Ea
         | AppSource::Ubisoft
+        | AppSource::WindowsFeature
+        | AppSource::WindowsUpdate
         | AppSource::Registry
         | AppSource::Orphaned => None,
     }

@@ -11,6 +11,8 @@ pub mod scoop;
 pub mod steam;
 pub mod steam_vdf;
 pub mod ubisoft;
+pub mod windows_feature;
+pub mod windows_update;
 pub mod winget;
 
 pub use appx::AppxAppProvider;
@@ -24,4 +26,6 @@ pub use registry::RegistryAppProvider;
 pub use scoop::ScoopAppProvider;
 pub use steam::SteamAppProvider;
 pub use ubisoft::UbisoftAppProvider;
+pub use windows_feature::WindowsFeatureProvider;
+pub use windows_update::WindowsUpdateProvider;
 pub use winget::WingetAppProvider;

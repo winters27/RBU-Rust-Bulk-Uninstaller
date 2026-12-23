@@ -3,7 +3,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rbu_core::SystemPaths;
 use serde::{Deserialize, Serialize};
 
 use crate::state::filters::{AppTag, Filters};
@@ -436,16 +435,7 @@ pub struct LoadOutcome {
 /// Resolved from the environment so window placement can be read before the GUI
 /// starts and before the engine graph exists.
 pub fn state_path() -> PathBuf {
-    let SystemPaths {
-        appdata,
-        local_appdata,
-        ..
-    } = SystemPaths::detect();
-    appdata
-        .or(local_appdata)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("rbu")
-        .join("gui-state.json")
+    rbu_core::footprint::gui_state_path()
 }
 
 pub fn load_state(path: &Path) -> LoadOutcome {

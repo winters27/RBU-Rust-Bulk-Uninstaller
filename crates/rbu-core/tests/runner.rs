@@ -615,6 +615,66 @@ fn reboot_exit_code_is_reported() {
 }
 
 #[test]
+fn windows_update_exit_3010_is_success_with_reboot_required() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = FakeLauncher::new([Behavior::Exit(3010)]);
+    let mut update = app(
+        dir.path(),
+        "update",
+        InstallerType::Unknown,
+        AppSource::WindowsUpdate,
+        true,
+    );
+    update.id = "winupdate:KB5043076".into();
+    update.display_name = "KB5043076 - Security Update".into();
+    let mut deps = deps(
+        launcher.clone(),
+        FakeRestore::ok(),
+        FakeControl::empty(),
+        FakeAppx::new(),
+    );
+    deps.elevated = true;
+    let summary = run(vec![update], base_options(), deps);
+    assert_eq!(summary.results[0].status, QueueItemStatus::RebootRequired);
+    assert_eq!(summary.results[0].exit_code, Some(3010));
+    assert_eq!(summary.reboot_required(), 1);
+    assert_eq!(launcher.commands().len(), 1);
+}
+
+#[test]
+fn windows_components_require_elevation_before_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    for source in [AppSource::WindowsFeature, AppSource::WindowsUpdate] {
+        let launcher = FakeLauncher::new([Behavior::Exit(0)]);
+        let summary = run(
+            vec![app(
+                dir.path(),
+                "component",
+                InstallerType::Unknown,
+                source,
+                true,
+            )],
+            base_options(),
+            deps(
+                launcher.clone(),
+                FakeRestore::ok(),
+                FakeControl::empty(),
+                FakeAppx::new(),
+            ),
+        );
+        assert_eq!(summary.results[0].status, QueueItemStatus::Skipped);
+        assert!(summary.results[0]
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("Administrator")));
+        assert!(
+            launcher.commands().is_empty(),
+            "{source:?} must not launch without elevation"
+        );
+    }
+}
+
+#[test]
 fn chromium_exit_19_is_success_without_retry() {
     let dir = tempfile::tempdir().unwrap();
     let launcher = FakeLauncher::new([Behavior::Exit(19)]);

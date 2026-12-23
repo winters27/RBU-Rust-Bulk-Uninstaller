@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use time::Date;
 
 use crate::ports::RegistryKey;
+use crate::util::{
+    exe_path_from_command, expand_env_vars, extract_drive_letter, normalize_path_key,
+};
 
 /// How an application is installed and therefore how it should be uninstalled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -74,6 +77,8 @@ pub enum AppSource {
     Ea,
     Ubisoft,
     Orphaned,
+    WindowsFeature,
+    WindowsUpdate,
 }
 
 impl AppSource {
@@ -86,6 +91,23 @@ impl AppSource {
             self,
             Self::Steam | Self::Epic | Self::Gog | Self::Ea | Self::Ubisoft
         )
+    }
+
+    /// Windows Optional Features and removable OS updates are managed by
+    /// Component Based Servicing, not by ordinary uninstaller files.
+    pub fn is_windows_component(self) -> bool {
+        matches!(self, Self::WindowsFeature | Self::WindowsUpdate)
+    }
+
+    /// These sources run `dism.exe`/`wusa.exe`, which require an elevated token.
+    pub fn requires_elevation(self) -> bool {
+        self.is_windows_component()
+    }
+
+    /// Windows owns their servicing store and registry keys, so RBU must never
+    /// scan for or delete filesystem/registry leftovers from these entries.
+    pub fn skips_leftovers(self) -> bool {
+        self.is_windows_component()
     }
 }
 
@@ -209,6 +231,63 @@ impl AppEntry {
             (None, normal) => normal,
         }
     }
+
+    /// Normalized drive letter the app is installed on.
+    ///
+    /// `install_location` is authoritative when non-empty. Otherwise falls back
+    /// to the display icon and then the uninstaller executable, skipping system
+    /// binaries such as `msiexec.exe` and `C:\Windows\System32\...` so an
+    /// unknown location is never misattributed to the Windows drive.
+    pub fn install_drive(&self) -> Option<char> {
+        if let Some(location) = self.install_location.as_deref() {
+            let raw = location.to_string_lossy();
+            if !raw.trim().is_empty() {
+                return extract_drive_letter(&raw);
+            }
+        }
+        if let Some(icon) = self.display_icon.as_deref() {
+            if let Some(drive) = display_icon_path(icon).as_deref().and_then(app_path_drive) {
+                return Some(drive);
+            }
+        }
+        self.uninstaller_command()
+            .and_then(exe_path_from_command)
+            .as_deref()
+            .and_then(app_path_drive)
+    }
+}
+
+fn display_icon_path(icon: &str) -> Option<std::path::PathBuf> {
+    let trimmed = icon.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let trimmed = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
+    let expanded = expand_env_vars(trimmed);
+    if let Some(rest) = expanded.strip_prefix('"') {
+        let end = rest.find('"').unwrap_or(rest.len());
+        let path = rest[..end].trim();
+        return (!path.is_empty()).then(|| std::path::PathBuf::from(path));
+    }
+    let path = match expanded.rsplit_once(',') {
+        Some((path, index)) if index.trim().parse::<i32>().is_ok() => path.trim(),
+        _ => expanded.trim(),
+    };
+    (!path.is_empty()).then(|| std::path::PathBuf::from(path))
+}
+
+fn app_path_drive(path: &std::path::Path) -> Option<char> {
+    let raw = path.to_string_lossy();
+    let key = normalize_path_key(path);
+    let file_name = key.rsplit('\\').next().unwrap_or_default();
+    let is_system_binary = file_name == "msiexec.exe"
+        || key.contains("\\windows\\system32\\")
+        || key.ends_with("\\windows\\system32")
+        || key.contains("\\windows\\syswow64\\")
+        || key.ends_with("\\windows\\syswow64");
+    (!is_system_binary)
+        .then(|| extract_drive_letter(&raw))
+        .flatten()
 }
 
 #[cfg(test)]
@@ -263,6 +342,69 @@ mod tests {
         }
         assert!(!AppSource::Registry.is_game());
         assert!(!AppSource::Orphaned.is_game());
+    }
+
+    #[test]
+    fn install_drive_prefers_install_location() {
+        let mut app = AppEntry::new("app", "App", AppSource::Registry);
+        app.install_location = Some(r"d:\Games\App".into());
+        app.uninstall_string = Some(r#""C:\Windows\System32\msiexec.exe" /x {1}"#.into());
+        assert_eq!(app.install_drive(), Some('D'));
+    }
+
+    #[test]
+    fn install_drive_falls_back_to_display_icon_and_uninstaller() {
+        let mut icon_app = AppEntry::new("icon", "Icon", AppSource::Registry);
+        icon_app.display_icon = Some(r#""E:\Apps\Icon\icon.exe",0"#.into());
+        assert_eq!(icon_app.install_drive(), Some('E'));
+
+        let mut resource_icon = AppEntry::new("resource", "Resource", AppSource::Registry);
+        resource_icon.display_icon = Some(r"F:\Apps\Resource\app.dll,-101".into());
+        assert_eq!(resource_icon.install_drive(), Some('F'));
+
+        let mut uninstaller = AppEntry::new("uninstall", "Uninstall", AppSource::Registry);
+        uninstaller.uninstall_string = Some(r#""D:\Apps\Tool\unins000.exe" /S"#.into());
+        assert_eq!(uninstaller.install_drive(), Some('D'));
+
+        let mut quoted_icon = AppEntry::new("at-icon", "At icon", AppSource::Registry);
+        quoted_icon.display_icon = Some(r#"@G:\Apps\At\app.ico,-3"#.into());
+        assert_eq!(quoted_icon.install_drive(), Some('G'));
+    }
+
+    #[test]
+    fn install_drive_ignores_msiexec_and_system_binary_fallbacks() {
+        for command in [
+            r"msiexec.exe /x {11111111-1111-1111-1111-111111111111}",
+            r"C:\Windows\System32\msiexec.exe /x {11111111-1111-1111-1111-111111111111}",
+            r#""C:\Windows\System32\msiexec.exe" /x {11111111-1111-1111-1111-111111111111}"#,
+            r"C:\Windows\SysWOW64\rundll32.exe foo.dll,Entry",
+        ] {
+            let mut app = AppEntry::new("sys", "System", AppSource::Registry);
+            app.uninstall_string = Some(command.into());
+            assert_eq!(app.install_drive(), None, "{command}");
+        }
+
+        let mut icon = AppEntry::new("shell-icon", "Shell icon", AppSource::Registry);
+        icon.display_icon = Some(r"C:\Windows\System32\shell32.dll,0".into());
+        assert_eq!(icon.install_drive(), None);
+
+        let mut empty = AppEntry::new("empty", "Empty", AppSource::Registry);
+        empty.install_location = Some(PathBuf::new());
+        empty.display_icon = Some("  ".into());
+        empty.uninstall_string = Some("  ".into());
+        assert_eq!(empty.install_drive(), None);
+    }
+
+    #[test]
+    fn install_drive_returns_none_for_unc_and_relative_install_locations() {
+        let mut unc = AppEntry::new("unc", "UNC", AppSource::Registry);
+        unc.install_location = Some(r"\\server\share\app".into());
+        unc.uninstall_string = Some(r"C:\Windows\System32\msiexec.exe".into());
+        assert_eq!(unc.install_drive(), None);
+
+        let mut relative = AppEntry::new("relative", "Relative", AppSource::Registry);
+        relative.install_location = Some(r"Apps\Local".into());
+        assert_eq!(relative.install_drive(), None);
     }
 }
 

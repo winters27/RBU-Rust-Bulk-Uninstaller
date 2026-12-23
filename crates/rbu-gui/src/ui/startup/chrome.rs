@@ -1,12 +1,8 @@
-//! Startup chrome: the unified command and filter bar, loading and warning
-//! cards, and empty states.
-//!
-//! The bar is the Applications bar with startup actions on the right: same
-//! search field, same chip groups and divider, same fixed wrap threshold, so both
-//! tabs start at the same vertical offset.
+//! Startup chrome: the action toolbar, warning banner, loading card, and empty
+//! states. Search and filters live in the collapsible left sidebar.
 
 use super::*;
-use crate::ui::toolbar::{rescan_button, stacks};
+use crate::ui::toolbar::{rescan_button, sidebar_toggle_button};
 
 /// What the command bar asked the view to apply after the paint.
 #[derive(Default)]
@@ -15,6 +11,7 @@ pub(super) struct BarOutput {
     pub uninstall: bool,
     pub action: Option<BulkAction>,
     pub restart_as_admin: bool,
+    pub toggle_sidebar: bool,
 }
 
 pub(super) fn loading_card(ui: &mut Ui, tokens: &theme::Tokens) {
@@ -36,19 +33,37 @@ pub(super) fn loading_card(ui: &mut Ui, tokens: &theme::Tokens) {
         });
 }
 
-pub(super) fn warnings(ui: &mut Ui, listing: &StartupListing, tokens: &theme::Tokens) {
+pub(super) fn warnings(
+    ui: &mut Ui,
+    listing: &StartupListing,
+    warning_ids: &BTreeSet<String>,
+    tokens: &theme::Tokens,
+) -> bool {
+    let missing: Vec<&StartupEntry> = listing
+        .entries
+        .iter()
+        .filter(|entry| warning_ids.contains(&entry.id))
+        .collect();
+    let total = listing.failures.len() + missing.len();
+    if total == 0 {
+        return false;
+    }
     egui::Frame::new()
         .fill(tokens.warning_soft)
         .stroke(egui::Stroke::new(1.0, tokens.warning_border))
-        .corner_radius(4)
-        .inner_margin(Margin::symmetric(10, 5))
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             egui::CollapsingHeader::new(
-                RichText::new(format!("Startup warnings ({})", listing.failures.len()))
+                RichText::new(format!("Startup warnings ({total})"))
                     .size(12.0)
+                    .strong()
                     .color(tokens.warning),
             )
+            .id_salt("startup-warnings")
             .default_open(false)
+            .show_background(false)
             .show(ui, |ui| {
                 for failure in &listing.failures {
                     ui.label(
@@ -57,123 +72,46 @@ pub(super) fn warnings(ui: &mut Ui, listing: &StartupListing, tokens: &theme::To
                             .color(tokens.text),
                     );
                 }
+                for entry in &missing {
+                    let target = entry
+                        .missing_target
+                        .clone()
+                        .or_else(|| rbu_core::util::exe_path_from_command(&entry.command));
+                    let reason = match target {
+                        Some(path) => {
+                            format!("{}: target not found ({})", entry.name, path.display())
+                        }
+                        None => format!("{}: missing startup command", entry.name),
+                    };
+                    ui.label(RichText::new(reason).size(12.0).color(tokens.text));
+                }
             });
         });
+    true
 }
 
-/// The shared command and filter bar plus the startup bulk actions.
+/// Applications-style action bar: the sidebar collapse toggle on the left and
+/// the Startup actions right-aligned, matching the Applications toolbars.
 pub(super) fn toolbar(
     ui: &mut Ui,
     state: &mut StartupUiState,
     plan: &BulkPlan,
+    sidebar_collapsed: bool,
     owner: Option<&str>,
 ) -> BarOutput {
     let mut output = BarOutput::default();
-    // The shared fixed threshold reserves the worst-case command and filter
-    // labels; the decision depends only on viewport width.
-    let stacked = stacks(ui.available_width());
-
-    if ui.available_width() < 800.0 {
-        ui.horizontal(|ui| search_cluster(ui, state));
-        ui.horizontal_wrapped(|ui| filter_cluster(ui, state));
-        ui.horizontal(|ui| action_cluster(ui, state, plan, owner, &mut output));
-    } else if stacked {
-        ui.horizontal(|ui| {
-            search_cluster(ui, state);
-            action_cluster(ui, state, plan, owner, &mut output);
-        });
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            filter_cluster(ui, state);
-        });
-    } else {
-        ui.horizontal(|ui| {
-            search_cluster(ui, state);
-            filter_cluster(ui, state);
-            // Last: the right-to-left child claims the remaining width.
-            action_cluster(ui, state, plan, owner, &mut output);
-        });
-    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if sidebar_toggle_button(ui, sidebar_collapsed).clicked() {
+            output.toggle_sidebar = true;
+        }
+        action_cluster(ui, state, plan, owner, &mut output);
+    });
 
     if plan.skipped > 0 {
         elevation_notice(ui, plan, &mut output);
     }
     output
-}
-
-fn search_cluster(ui: &mut Ui, state: &mut StartupUiState) {
-    search_field(
-        ui,
-        egui::Id::new("rbu-startup-search"),
-        &mut state.query,
-        "Search startup entries…",
-        &mut state.focus_search,
-    );
-    if !state.query.is_empty() && ghost_button(ui, "Clear").clicked() {
-        state.query.clear();
-    }
-}
-
-fn filter_cluster(ui: &mut Ui, state: &mut StartupUiState) {
-    let tokens = *theme::tokens(ui);
-    if neutral_toggle_chip(
-        ui,
-        state.filters.enabled == Some(true),
-        "Enabled",
-        "Show only entries that start with Windows",
-    )
-    .clicked()
-    {
-        state.filters.enabled = (state.filters.enabled != Some(true)).then_some(true);
-    }
-    if neutral_toggle_chip(
-        ui,
-        state.filters.enabled == Some(false),
-        "Disabled",
-        "Show only entries that are switched off",
-    )
-    .clicked()
-    {
-        state.filters.enabled = (state.filters.enabled != Some(false)).then_some(false);
-    }
-
-    // The same 1 x 16px rule Applications uses between its chip families.
-    ui.add_space(2.0);
-    let (rule, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
-    ui.painter().rect_filled(rule, 0.0, tokens.border);
-    ui.add_space(2.0);
-
-    if neutral_toggle_chip(
-        ui,
-        state.filters.scope == Some(StartupScope::User),
-        "User",
-        "Show only current-user entries",
-    )
-    .clicked()
-    {
-        state.filters.scope =
-            (state.filters.scope != Some(StartupScope::User)).then_some(StartupScope::User);
-    }
-    if neutral_toggle_chip(
-        ui,
-        state.filters.scope == Some(StartupScope::Machine),
-        "Machine",
-        "Show only machine-wide entries",
-    )
-    .clicked()
-    {
-        state.filters.scope =
-            (state.filters.scope != Some(StartupScope::Machine)).then_some(StartupScope::Machine);
-    }
-
-    let active = state.filters.active_count();
-    if active > 0
-        && ghost_button(ui, format!("Clear filters ({active})"))
-            .on_hover_text("Show every startup entry again")
-            .clicked()
-    {
-        state.filters = StartupFilters::default();
-    }
 }
 
 fn action_cluster(

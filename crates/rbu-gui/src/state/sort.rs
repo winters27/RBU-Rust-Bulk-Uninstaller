@@ -245,6 +245,8 @@ pub fn source_label(source: AppSource) -> &'static str {
         AppSource::Ea => "EA",
         AppSource::Ubisoft => "Ubisoft",
         AppSource::Orphaned => "Orphaned",
+        AppSource::WindowsFeature => "Windows feature",
+        AppSource::WindowsUpdate => "Windows update",
     }
 }
 

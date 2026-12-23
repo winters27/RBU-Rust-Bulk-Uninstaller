@@ -15,8 +15,9 @@ use rbu_core::{
 };
 use rbu_win32::{
     Win32AppxPackages, Win32AppxRemover, Win32Elevation, Win32KnownFolders, Win32MsiProducts,
-    Win32ProcessControl, Win32ProcessLauncher, Win32Registry, Win32RegistryWriter,
-    Win32RestorePoint, Win32ShortcutResolver, Win32SignatureVerifier, Win32StartupStore,
+    Win32OptionalFeatures, Win32ProcessControl, Win32ProcessLauncher, Win32Registry,
+    Win32RegistryWriter, Win32RestorePoint, Win32ShortcutResolver, Win32SignatureVerifier,
+    Win32StartupStore, Win32WindowsUpdates,
 };
 
 pub struct Context {
@@ -76,7 +77,7 @@ impl Context {
 
     /// Opt-in reboot fallback for locked leftovers.
     ///
-    /// Built on demand: only a run that passes `--schedule-reboot-delete` and
+    /// Built on demand: only a run that passes `--delete-on-reboot` and
     /// hits a locked path ever needs it.
     pub fn reboot_deleter(&self) -> Arc<dyn RebootDeleter> {
         Arc::new(rbu_win32::Win32RebootDeleter::new())
@@ -99,6 +100,8 @@ impl Context {
                     registry: self.registry.clone(),
                     msi_products: Arc::new(Win32MsiProducts::new()),
                     appx_packages: Arc::new(Win32AppxPackages::new()),
+                    optional_features: Arc::new(Win32OptionalFeatures::new()),
+                    windows_updates: Arc::new(Win32WindowsUpdates::new(self.registry.clone())),
                     signature_verifier: verifier,
                 },
                 &self.paths,

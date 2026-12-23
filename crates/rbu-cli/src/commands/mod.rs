@@ -6,6 +6,7 @@ mod junk;
 mod list;
 mod program_files;
 mod restore_point;
+mod self_clean;
 mod startup;
 mod uninstall;
 mod update;
@@ -27,6 +28,7 @@ pub fn run(command: Command, context: &Context) -> Result<ExitStatus, CommandErr
         Command::ProgramFiles(args) => program_files::run(args, context),
         Command::RestorePoint(args) => restore_point::run(args, context),
         Command::Update(args) => update::run(args, context),
+        Command::SelfClean(args) => self_clean::run(args, context),
     }
 }
 

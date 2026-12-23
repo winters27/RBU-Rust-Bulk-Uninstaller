@@ -46,6 +46,9 @@ pub enum Command {
     RestorePoint(RestorePointArgs),
     /// Check for a newer RBU release, or apply it.
     Update(UpdateArgs),
+    /// Remove RBU's own caches, temp files, or all saved user data.
+    #[command(name = "self-clean")]
+    SelfClean(SelfCleanArgs),
 }
 
 /// Field `--sort` orders the application list by.
@@ -61,11 +64,20 @@ pub enum SortField {
 pub struct ListArgs {
     #[arg(long, value_parser = parse_source, value_name = "SOURCE")]
     pub source: Option<AppSource>,
+    /// Show only apps installed on this drive (D, d, D:, or D:\).
+    #[arg(long, value_parser = parse_drive, value_name = "LETTER")]
+    pub drive: Option<char>,
     #[arg(long, value_name = "QUERY")]
     pub filter: Option<String>,
     /// Include hidden system components.
     #[arg(long, alias = "include-system")]
     pub all: bool,
+    /// Include Windows Optional Features (hidden by default).
+    #[arg(long)]
+    pub include_features: bool,
+    /// Include removable Windows Updates (hidden by default).
+    #[arg(long)]
+    pub include_updates: bool,
     /// Show only registry entries whose uninstall command no longer exists.
     #[arg(long)]
     pub dead_only: bool,
@@ -93,9 +105,12 @@ pub struct UninstallArgs {
         conflicts_with = "preset"
     )]
     pub targets: Vec<String>,
-    /// Resolve app selection from a JSON v1 `.rbul` preset.
+    /// Resolve app selection from a JSON v1 `.rbul` preset or a read-only `.bcul` list.
     #[arg(long, value_name = "PATH", conflicts_with = "targets")]
     pub preset: Option<PathBuf>,
+    /// Only uninstall selected apps discovered from this source.
+    #[arg(long, value_parser = parse_source, value_name = "SOURCE")]
+    pub source: Option<AppSource>,
     #[arg(long)]
     pub quiet: bool,
     #[arg(
@@ -113,9 +128,13 @@ pub struct UninstallArgs {
     #[arg(long)]
     pub kill_locking: bool,
     /// Opt-in: register leftovers a running process keeps locked for deletion
-    /// at the next reboot. Requires an elevated process.
-    #[arg(long, requires = "remove_junk")]
-    pub schedule_reboot_delete: bool,
+    /// at the next reboot. Requires an elevated process and --remove-junk.
+    #[arg(
+        long,
+        visible_alias = "schedule-reboot-delete",
+        requires = "remove_junk"
+    )]
+    pub delete_on_reboot: bool,
     #[arg(long)]
     pub dry_run: bool,
     #[arg(long)]
@@ -215,6 +234,24 @@ pub struct ProgramFilesArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct SelfCleanArgs {
+    /// Preview what would be removed without deleting anything.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Remove only runtime caches and stale updater temp files; keep saved user data.
+    #[arg(long, conflicts_with = "all")]
+    pub cache_only: bool,
+    /// Remove all RBU user data, logs/history, registry backups, caches, and temp files.
+    #[arg(long, conflicts_with = "cache_only")]
+    pub all: bool,
+    /// Confirm the full wipe requested by --all.
+    #[arg(long)]
+    pub yes: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct RestorePointArgs {
     #[command(subcommand)]
     pub command: RestorePointCommand,
@@ -264,8 +301,24 @@ fn parse_source(value: &str) -> Result<AppSource, String> {
         "ea" | "ea-app" | "origin" => Ok(AppSource::Ea),
         "ubisoft" | "ubisoft-connect" | "uplay" => Ok(AppSource::Ubisoft),
         "orphaned" | "orphan" => Ok(AppSource::Orphaned),
+        "windows-feature" | "windowsfeature" | "feature" => Ok(AppSource::WindowsFeature),
+        "windows-update" | "windowsupdate" | "update" => Ok(AppSource::WindowsUpdate),
         _ => Err(format!(
-            "unknown source '{value}'; expected registry, msi, appx, winget, scoop, chocolatey, steam, epic, gog, ea, ubisoft, or orphaned"
+            "unknown source '{value}'; expected registry, msi, appx, winget, scoop, chocolatey, steam, epic, gog, ea, ubisoft, orphaned, windows-feature, or windows-update"
+        )),
+    }
+}
+
+fn parse_drive(value: &str) -> Result<char, String> {
+    let trimmed = value.trim();
+    let trimmed = trimmed.strip_suffix('\\').unwrap_or(trimmed);
+    let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    let trimmed = trimmed.strip_suffix(':').unwrap_or(trimmed);
+    let mut chars = trimmed.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) if ch.is_ascii_alphabetic() => Ok(ch.to_ascii_uppercase()),
+        _ => Err(format!(
+            "invalid drive '{value}'; expected a single ASCII letter such as D or D:\\"
         )),
     }
 }
@@ -406,6 +459,23 @@ mod tests {
     }
 
     #[test]
+    fn drive_filter_accepts_letter_colon_and_root_forms() {
+        for raw in ["D", "d", "D:", "D:\\", "d:/"] {
+            let cli = Cli::try_parse_from(["rbu", "list", "--drive", raw]).unwrap();
+            match cli.command {
+                Command::List(args) => assert_eq!(args.drive, Some('D'), "{raw}"),
+                _ => panic!("wrong command"),
+            }
+        }
+        for raw in ["", "DD", "1", "D:extra"] {
+            assert!(
+                Cli::try_parse_from(["rbu", "list", "--drive", raw]).is_err(),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
     fn desc_without_sort_is_rejected() {
         assert!(Cli::try_parse_from(["rbu", "list", "--desc"]).is_err());
     }
@@ -422,6 +492,58 @@ mod tests {
             Command::Uninstall(args) => assert!(args.kill_locking),
             _ => panic!("wrong command"),
         }
+    }
+
+    #[test]
+    fn uninstall_delete_on_reboot_is_opt_in_and_requires_leftover_cleanup() {
+        let default =
+            Cli::try_parse_from(["rbu", "uninstall", "app-1", "--remove-junk", "good"]).unwrap();
+        match default.command {
+            Command::Uninstall(args) => assert!(!args.delete_on_reboot),
+            _ => panic!("wrong command"),
+        }
+
+        let opted_in = Cli::try_parse_from([
+            "rbu",
+            "uninstall",
+            "app-1",
+            "--remove-junk",
+            "good",
+            "--delete-on-reboot",
+        ])
+        .unwrap();
+        match opted_in.command {
+            Command::Uninstall(args) => assert!(args.delete_on_reboot),
+            _ => panic!("wrong command"),
+        }
+
+        assert!(Cli::try_parse_from(["rbu", "uninstall", "app-1", "--delete-on-reboot"]).is_err());
+    }
+
+    #[test]
+    fn parses_self_clean_modes() {
+        let dry = Cli::try_parse_from(["rbu", "self-clean", "--dry-run"]).unwrap();
+        match dry.command {
+            Command::SelfClean(args) => {
+                assert!(args.dry_run);
+                assert!(!args.cache_only);
+                assert!(!args.all);
+                assert!(!args.yes);
+            }
+            _ => panic!("wrong command"),
+        }
+
+        let all = Cli::try_parse_from(["rbu", "self-clean", "--all", "--yes"]).unwrap();
+        match all.command {
+            Command::SelfClean(args) => {
+                assert!(args.all);
+                assert!(args.yes);
+                assert!(!args.cache_only);
+            }
+            _ => panic!("wrong command"),
+        }
+
+        assert!(Cli::try_parse_from(["rbu", "self-clean", "--cache-only", "--all"]).is_err());
     }
 
     #[test]
@@ -449,6 +571,28 @@ mod tests {
         assert!(
             Cli::try_parse_from(["rbu", "uninstall", "app-1", "--preset", "dev.rbul"]).is_err()
         );
+    }
+
+    #[test]
+    fn parses_uninstall_read_only_bcul_list_path() {
+        let cli = Cli::try_parse_from([
+            "rbu",
+            "uninstall",
+            "--preset",
+            r"C:\lists\devices.bcul",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Uninstall(args) => {
+                assert!(args.targets.is_empty());
+                assert_eq!(args.preset, Some(PathBuf::from(r"C:\lists\devices.bcul")));
+                assert!(args.dry_run);
+                assert!(args.json);
+            }
+            _ => panic!("wrong command"),
+        }
     }
 
     #[test]
@@ -584,5 +728,48 @@ mod tests {
             );
         }
         assert!(parse_source("not-a-source").is_err());
+    }
+
+    #[test]
+    fn parses_windows_component_sources_and_visibility_flags() {
+        for (value, expected) in [
+            ("windows-feature", AppSource::WindowsFeature),
+            ("windowsfeature", AppSource::WindowsFeature),
+            ("windows-update", AppSource::WindowsUpdate),
+            ("WINDOWS-UPDATE", AppSource::WindowsUpdate),
+        ] {
+            assert_eq!(parse_source(value).unwrap(), expected, "{value}");
+        }
+        let cli = Cli::try_parse_from([
+            "rbu",
+            "list",
+            "--source",
+            "windows-update",
+            "--include-features",
+            "--include-updates",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::List(args) => {
+                assert_eq!(args.source, Some(AppSource::WindowsUpdate));
+                assert!(args.include_features);
+                assert!(args.include_updates);
+            }
+            _ => panic!("wrong command"),
+        }
+        let cli = Cli::try_parse_from([
+            "rbu",
+            "uninstall",
+            "--source",
+            "windows-feature",
+            "winfeature:NetFx3",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Uninstall(args) => {
+                assert_eq!(args.source, Some(AppSource::WindowsFeature));
+            }
+            _ => panic!("wrong command"),
+        }
     }
 }

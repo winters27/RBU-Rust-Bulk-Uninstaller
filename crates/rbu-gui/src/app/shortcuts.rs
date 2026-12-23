@@ -53,6 +53,10 @@ impl RbuApp {
             // Ctrl+F searches the tab in front of the user. Applications and
             // Hidden share one command bar, so Hidden must not switch tabs.
             if self.tab == Tab::Startup {
+                if self.sidebar_collapsed {
+                    self.sidebar_collapsed = false;
+                    self.settings_dirty = true;
+                }
                 self.startup.focus_search = true;
             } else {
                 // The Applications/Hidden search lives in the collapsible

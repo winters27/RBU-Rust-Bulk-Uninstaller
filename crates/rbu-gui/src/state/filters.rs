@@ -23,7 +23,7 @@ impl AppTag {
 }
 
 /// Source-filter order and labels in the Applications toolbar dropdown.
-pub const SOURCE_FILTERS: [(AppSource, &str); 12] = [
+pub const SOURCE_FILTERS: [(AppSource, &str); 14] = [
     (AppSource::Registry, "Registry"),
     (AppSource::Msi, "MSI"),
     (AppSource::AppX, "Store/AppX"),
@@ -36,6 +36,8 @@ pub const SOURCE_FILTERS: [(AppSource, &str); 12] = [
     (AppSource::Ea, "EA"),
     (AppSource::Ubisoft, "Ubisoft"),
     (AppSource::Orphaned, "Orphaned"),
+    (AppSource::WindowsFeature, "Windows feature"),
+    (AppSource::WindowsUpdate, "Windows update"),
 ];
 
 /// Visibility toggles for the app table.
@@ -45,6 +47,10 @@ pub struct Filters {
     pub hide_system: bool,
     pub show_store: bool,
     pub show_orphaned: bool,
+    /// Opt-in: show Windows Optional Features (serviced by Windows).
+    pub show_windows_features: bool,
+    /// Opt-in: show removable Windows Updates (serviced by Windows).
+    pub show_windows_updates: bool,
     /// Diagnostic filter: when true, show only apps with no usable uninstall command.
     pub invalid_only: bool,
     /// Diagnostic filter: when true, show only unsigned apps.
@@ -53,6 +59,10 @@ pub struct Filters {
     pub protected_only: bool,
     /// Source-filter selection; empty means every provider source is shown.
     pub sources: Vec<AppSource>,
+    /// Drive-filter selection (normalized ASCII drive letters); empty means
+    /// every detected drive is shown.
+    #[serde(default)]
+    pub drives: Vec<char>,
     /// Optional local tag filter; `None` shows every app regardless of tags.
     #[serde(default)]
     pub tag_filter: Option<AppTag>,
@@ -64,10 +74,13 @@ impl Default for Filters {
             hide_system: true,
             show_store: true,
             show_orphaned: true,
+            show_windows_features: false,
+            show_windows_updates: false,
             invalid_only: false,
             unsigned_only: false,
             protected_only: false,
             sources: Vec::new(),
+            drives: Vec::new(),
             tag_filter: None,
         }
     }
@@ -79,10 +92,13 @@ impl Filters {
         usize::from(!self.hide_system)
             + usize::from(!self.show_store)
             + usize::from(!self.show_orphaned)
+            + usize::from(self.show_windows_features)
+            + usize::from(self.show_windows_updates)
             + usize::from(self.invalid_only)
             + usize::from(self.unsigned_only)
             + usize::from(self.protected_only)
             + usize::from(!self.sources.is_empty())
+            + usize::from(!self.drives.is_empty())
             + usize::from(self.tag_filter.is_some())
     }
 
@@ -98,6 +114,27 @@ impl Filters {
         self.sources.clear();
     }
 
+    pub fn toggle_drive(&mut self, drive: char) {
+        let drive = drive.to_ascii_uppercase();
+        if let Some(position) = self.drives.iter().position(|selected| *selected == drive) {
+            self.drives.remove(position);
+        } else {
+            self.drives.push(drive);
+        }
+    }
+
+    pub fn clear_drives(&mut self) {
+        self.drives.clear();
+    }
+
+    pub(crate) fn matches_drive(&self, drive: Option<char>) -> bool {
+        self.drives.is_empty()
+            || drive.is_some_and(|drive| {
+                let drive = drive.to_ascii_uppercase();
+                self.drives.contains(&drive)
+            })
+    }
+
     pub fn matches(&self, app: &AppEntry) -> bool {
         self.matches_with_dead(app, false)
     }
@@ -105,11 +142,20 @@ impl Filters {
     pub fn matches_with_dead(&self, app: &AppEntry, is_dead: bool) -> bool {
         self.matches_except_sources(app, is_dead)
             && (self.sources.is_empty() || self.sources.contains(&app.source))
+            && self.matches_drive(app.install_drive())
     }
 
     /// All visibility and quick-filter checks except the source whitelist.
     pub(crate) fn matches_except_sources(&self, app: &AppEntry, is_dead: bool) -> bool {
-        if self.hide_system && app.is_system_component {
+        if app.source == AppSource::WindowsFeature {
+            if !self.show_windows_features {
+                return false;
+            }
+        } else if app.source == AppSource::WindowsUpdate {
+            if !self.show_windows_updates {
+                return false;
+            }
+        } else if self.hide_system && app.is_system_component {
             return false;
         }
         if !self.show_store && app.source == AppSource::AppX {
@@ -144,6 +190,8 @@ pub(crate) fn source_filter_index(source: AppSource) -> Option<usize> {
         AppSource::Ea => 9,
         AppSource::Ubisoft => 10,
         AppSource::Orphaned => 11,
+        AppSource::WindowsFeature => 12,
+        AppSource::WindowsUpdate => 13,
     })
 }
 
@@ -273,12 +321,38 @@ mod tests {
     fn source_filter_empty_shows_every_provider() {
         let filters = Filters::default();
         assert!(filters.sources.is_empty());
-        assert_eq!(SOURCE_FILTERS.len(), 12);
+        assert_eq!(SOURCE_FILTERS.len(), 14);
         for (source, label) in SOURCE_FILTERS {
             let app = AppEntry::new("app", "App", source);
-            assert!(filters.matches(&app), "default filter hid {label}");
+            if matches!(source, AppSource::WindowsFeature | AppSource::WindowsUpdate) {
+                assert!(!filters.matches(&app), "default filter showed {label}");
+            } else {
+                assert!(filters.matches(&app), "default filter hid {label}");
+            }
         }
         assert_eq!(filters.active_count(), 0);
+    }
+
+    #[test]
+    fn windows_components_are_opt_in_even_when_hide_system_is_off() {
+        let mut filters = Filters {
+            hide_system: false,
+            ..Default::default()
+        };
+        let feature = AppEntry::new("winfeature:NetFx3", "NetFx3", AppSource::WindowsFeature);
+        let update = AppEntry::new("winupdate:KB5043076", "KB5043076", AppSource::WindowsUpdate);
+        assert!(!filters.matches(&feature));
+        assert!(!filters.matches(&update));
+        assert_eq!(filters.active_count(), 1);
+
+        filters.show_windows_features = true;
+        assert!(filters.matches(&feature));
+        assert!(!filters.matches(&update));
+        assert_eq!(filters.active_count(), 2);
+
+        filters.show_windows_updates = true;
+        assert!(filters.matches(&update));
+        assert_eq!(filters.active_count(), 3);
     }
 
     #[test]
@@ -304,5 +378,46 @@ mod tests {
         filters.clear_sources();
         assert!(filters.sources.is_empty());
         assert!(filters.matches(&AppEntry::new("reg", "Registry", AppSource::Registry)));
+    }
+
+    #[test]
+    fn drive_filter_narrows_and_clears() {
+        let mut filters = Filters::default();
+        let mut on_c = app("c-app");
+        on_c.install_location = Some(r"C:\Apps\C".into());
+        let mut on_d = app("d-app");
+        on_d.install_location = Some(r"d:\Apps\D".into());
+        let unknown = app("unknown");
+
+        assert!(filters.matches(&on_c));
+        assert!(filters.matches(&on_d));
+        assert!(filters.matches(&unknown));
+
+        filters.toggle_drive('d');
+        assert_eq!(filters.drives, vec!['D']);
+        assert_eq!(filters.active_count(), 1);
+        assert!(!filters.matches(&on_c));
+        assert!(filters.matches(&on_d));
+        assert!(!filters.matches(&unknown));
+
+        filters.toggle_drive('C');
+        assert_eq!(filters.drives, vec!['D', 'C']);
+        assert!(filters.matches(&on_c));
+        assert!(filters.matches(&on_d));
+
+        filters.toggle_drive('D');
+        assert_eq!(filters.drives, vec!['C']);
+        assert!(filters.matches(&on_c));
+        assert!(!filters.matches(&on_d));
+
+        filters.toggle_drive('c');
+        assert!(filters.drives.is_empty());
+        assert_eq!(filters.active_count(), 0);
+        assert!(filters.matches(&on_d));
+
+        filters.toggle_drive('E');
+        filters.clear_drives();
+        assert!(filters.drives.is_empty());
+        assert!(filters.matches(&on_d));
     }
 }

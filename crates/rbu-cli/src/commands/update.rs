@@ -217,7 +217,11 @@ fn apply(
     })?;
     let staging = rbu_core::staging::create_staged_dir(
         &staging_root,
-        &format!("rbu-update-{}", plan.version),
+        &format!(
+            "{}{}",
+            rbu_core::footprint::UPDATE_TEMP_PREFIX,
+            plan.version
+        ),
     )
     .map_err(|error| {
         CommandError::fatal(
@@ -267,6 +271,11 @@ fn apply(
                 },
             )?;
             staging_guard.keep();
+            if let Err(error) =
+                rbu_win32::spawn_installer_update_cleanup(&staging, std::process::id())
+            {
+                eprintln!("warning: could not start the update staging cleanup helper: {error}");
+            }
             Ok(Applied {
                 digest,
                 message:

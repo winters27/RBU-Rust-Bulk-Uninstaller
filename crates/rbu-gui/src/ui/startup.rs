@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::mpsc::Sender;
 
 // Imports are the shared prelude for `chrome`, `table`, and `confirm`: each
@@ -9,15 +10,15 @@ use egui_extras::{Column, TableBuilder};
 use rbu_core::{StartupEntry, StartupListing, StartupScope, StartupSource};
 
 use crate::state::startup::{
-    plan_bulk, retain_present_delete_targets, scope_label, source_label, BulkAction, BulkPlan,
-    StartupFilters, StartupSelection, StartupSort, StartupSortColumn, StartupView,
+    plan_bulk, retain_present_delete_targets, scope_label, source_label, startup_warning_ids,
+    BulkAction, BulkPlan, StartupFilters, StartupSelection, StartupSort, StartupSortColumn,
+    StartupView,
 };
 use crate::state::view_model::AppListModel;
 use crate::theme;
-use crate::ui::toolbar::search_field;
 use crate::ui::{
-    danger_button, fluent_checkbox, ghost_button, neutral_toggle_chip, notice, secondary_button,
-    sort_chevron, startup_icon, Tone,
+    danger_button, fluent_checkbox, ghost_button, notice, secondary_button, sort_chevron,
+    startup_icon, Tone,
 };
 use crate::worker::icons::{IconCache, IconRequest};
 use crate::worker::GuiCommand;
@@ -27,6 +28,7 @@ use crate::worker::GuiCommand;
 mod chrome;
 mod confirm;
 pub(crate) mod inspector;
+pub(crate) mod sidebar;
 mod table;
 
 pub use confirm::show_delete_confirm;
@@ -40,15 +42,20 @@ const SELECT_WIDTH: f32 = 42.0;
 const ICON_WIDTH: f32 = 26.0;
 const ICON_SIZE: f32 = 20.0;
 const COLUMN_GAP: f32 = 8.0;
-const NAME_MIN: f32 = 180.0;
-const COMMAND_MIN: f32 = 220.0;
-/// Command is user-resizable but capped so it never crushes App names.
-const COMMAND_MAX: f32 = 320.0;
+const NAME_MIN: f32 = 132.0;
+/// Name is bounded so Command absorbs the window's extra width instead of
+/// leaving a wide empty gulf after short app names.
+const NAME_MAX: f32 = 260.0;
+const COMMAND_MIN: f32 = 132.0;
 /// Owning application, shown when a startup command resolves into an install.
-const APP_MIN: f32 = 96.0;
-const SOURCE_MIN: f32 = 72.0;
-const SCOPE_MIN: f32 = 82.0;
-const STATUS_MIN: f32 = 96.0;
+const APP_MIN: f32 = 72.0;
+const APP_MAX: f32 = 140.0;
+const SOURCE_MIN: f32 = 64.0;
+const SOURCE_MAX: f32 = 84.0;
+const SCOPE_MIN: f32 = 64.0;
+const SCOPE_MAX: f32 = 84.0;
+const STATUS_MIN: f32 = 82.0;
+const STATUS_MAX: f32 = 96.0;
 /// Narrowest table this layout needs with every column shown, inter-column gaps
 /// included. Fits the 936px central panel at the 960px minimum window.
 pub const MIN_TABLE_WIDTH: f32 = SELECT_WIDTH
@@ -87,6 +94,8 @@ pub enum StartupAction {
     Status(String),
     /// Relaunch RBU elevated so machine-wide entries become reachable.
     RestartAsAdmin,
+    /// Flip the persisted sidebar collapse state from the action toolbar.
+    ToggleSidebar,
 }
 
 /// The non-state inputs the view needs, bundled so the signature stays readable.
@@ -98,6 +107,7 @@ pub struct StartupContext<'a> {
     pub icons: &'a mut IconCache,
     pub requests: &'a Sender<IconRequest>,
     pub commands: &'a Sender<GuiCommand>,
+    pub sidebar_collapsed: bool,
 }
 
 /// Row-level requests collected during a paint, applied once the table is done.
@@ -142,6 +152,8 @@ pub struct StartupUiState {
     /// Bumped whenever the listing is replaced so [`StartupView`] invalidates.
     revision: u64,
     view: StartupView,
+    /// Entry ids whose local startup target is missing (amber warning state).
+    warnings: BTreeSet<String>,
 }
 
 impl StartupUiState {
@@ -151,6 +163,7 @@ impl StartupUiState {
         // prune stale ids so counts, labels and commands only ever name
         // entries still in the listing (empty prunes to a dismissed dialog).
         retain_present_delete_targets(&mut self.delete_targets, &listing.entries);
+        self.warnings = startup_warning_ids(&listing.entries);
         self.listing = Some(listing);
         self.revision += 1;
         self.loading = false;
@@ -175,8 +188,26 @@ impl StartupUiState {
             .listing
             .as_ref()
             .map_or(&[], |listing| listing.entries.as_slice());
-        self.view
-            .sync(self.revision, entries, &self.query, self.filters, self.sort);
+        self.view.sync(
+            self.revision,
+            entries,
+            &self.query,
+            self.filters,
+            self.sort,
+            &self.warnings,
+        );
+    }
+
+    pub fn warning_count(&self) -> usize {
+        self.warnings.len()
+    }
+
+    pub fn sidebar_counts(&self) -> crate::state::startup::StartupSidebarCounts {
+        let entries: &[StartupEntry] = self
+            .listing
+            .as_ref()
+            .map_or(&[], |listing| listing.entries.as_slice());
+        crate::state::startup::sidebar_counts(entries, &self.query, self.filters, &self.warnings)
     }
 
     /// Rows that survive the chips and the search.
@@ -363,7 +394,13 @@ pub fn show(
     } else {
         None
     };
-    let bar = chrome::toolbar(ui, state, &plan, owner.map(|app| app.display_name.as_str()));
+    let bar = chrome::toolbar(
+        ui,
+        state,
+        &plan,
+        context.sidebar_collapsed,
+        owner.map(|app| app.display_name.as_str()),
+    );
     if let Some(app) = owner.filter(|_| bar.uninstall) {
         actions.push(StartupAction::UninstallApp {
             app_id: app.id.clone(),
@@ -399,6 +436,9 @@ pub fn show(
     if bar.restart_as_admin {
         actions.push(StartupAction::RestartAsAdmin);
     }
+    if bar.toggle_sidebar {
+        actions.push(StartupAction::ToggleSidebar);
+    }
 
     ui.add_space(6.0);
     if let Some(error) = &state.error {
@@ -410,14 +450,11 @@ pub fn show(
         chrome::loading_card(ui, &tokens);
         return;
     };
-    let has_warnings = state
+    let warnings_shown = state
         .listing
         .as_ref()
-        .is_some_and(|listing| !listing.failures.is_empty());
-    if has_warnings {
-        if let Some(listing) = state.listing.as_ref() {
-            chrome::warnings(ui, listing, &tokens);
-        }
+        .is_some_and(|listing| chrome::warnings(ui, listing, &state.warnings, &tokens));
+    if warnings_shown {
         ui.add_space(8.0);
     }
     if total == 0 {
@@ -450,6 +487,7 @@ pub fn show(
             selection: &state.selection,
             focused: focused.as_deref(),
             scroll_to: scroll_to.as_deref(),
+            warnings: &state.warnings,
         },
         context.icons,
         context.requests,
@@ -532,13 +570,14 @@ struct TableView<'a> {
     selection: &'a StartupSelection,
     focused: Option<&'a str>,
     scroll_to: Option<&'a str>,
+    warnings: &'a BTreeSet<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         handle_keys, show, show_delete_confirm, StartupAction, StartupContext, StartupUiState,
-        COMMAND_MAX, COMMAND_MIN, MIN_TABLE_WIDTH, NAME_MIN,
+        MIN_TABLE_WIDTH, NAME_MAX,
     };
     use crate::state::settings::ThemeSetting;
     use crate::state::startup::{StartupFilters, StartupSort, StartupSortColumn};
@@ -547,7 +586,8 @@ mod tests {
     use crate::worker::icons::{IconCache, IconRequest};
     use crate::worker::GuiCommand;
     use rbu_core::{
-        AppEntry, AppSource, StartupEntry, StartupListing, StartupScope, StartupSource,
+        AppEntry, AppSource, StartupEntry, StartupFailure, StartupListing, StartupScope,
+        StartupSource,
     };
     use std::path::PathBuf;
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -559,21 +599,21 @@ mod tests {
         let rows = [
             (
                 "Spotify",
-                r#""C:\Users\Example\AppData\Roaming\Spotify\Spotify.exe" --autostart"#,
+                r#""C:\__rbu_missing__\Spotify\Spotify.exe" --autostart"#,
                 StartupSource::Run,
                 StartupScope::User,
                 true,
             ),
             (
                 "OneDrive",
-                r#""C:\Program Files\Microsoft OneDrive\OneDrive.exe" /background"#,
+                r#""C:\__rbu_missing__\OneDrive\OneDrive.exe" /background"#,
                 StartupSource::RunOnce,
                 StartupScope::Machine,
                 true,
             ),
             (
                 "Teams",
-                r#""C:\Program Files\Teams\Update.exe" --processStart Teams.exe"#,
+                r#""C:\__rbu_missing__\Teams\Update.exe" --processStart Teams.exe"#,
                 StartupSource::StartupFolder,
                 StartupScope::User,
                 false,
@@ -581,7 +621,7 @@ mod tests {
             (
                 // Unquoted path with spaces: the tokenizer must not split it.
                 "Adobe Update",
-                r#"C:\Program Files (x86)\Common Files\Adobe\ARM\1.0\AdobeARM.exe"#,
+                r#"C:\__rbu_missing__\Adobe ARM\1.0\AdobeARM.exe"#,
                 StartupSource::ScheduledTask,
                 StartupScope::Machine,
                 false,
@@ -604,7 +644,7 @@ mod tests {
     fn app_model() -> AppListModel {
         let mut spotify = AppEntry::new("Spotify", "app:spotify", AppSource::Registry);
         spotify.uninstall_string = Some("uninstall.exe".into());
-        spotify.install_location = Some(PathBuf::from(r"C:\Users\Example\AppData\Roaming\Spotify"));
+        spotify.install_location = Some(PathBuf::from(r"C:\__rbu_missing__\Spotify"));
         let mut model = AppListModel::default();
         model.set_apps(vec![spotify]);
         model
@@ -634,6 +674,8 @@ mod tests {
         sent: Option<Receiver<GuiCommand>>,
         actions: Vec<StartupAction>,
         elevated: bool,
+        sidebar_width: f32,
+        sidebar_collapsed: bool,
     }
 
     impl Harness {
@@ -643,6 +685,10 @@ mod tests {
             let mut applied_theme = None;
             let mut applied_dark = None;
             theme::apply(&ctx, theme_setting, &mut applied_theme, &mut applied_dark);
+            let active = ctx.theme();
+            let mut style = (*ctx.style_of(active)).clone();
+            style.animation_time = 0.0;
+            ctx.set_style_of(active, style);
             let (requests, _request_rx) = mpsc::channel();
             let (commands, sent) = mpsc::channel();
             Self {
@@ -656,6 +702,8 @@ mod tests {
                 sent: Some(sent),
                 actions: Vec::new(),
                 elevated,
+                sidebar_width: crate::state::settings::SIDEBAR_WIDTH_DEFAULT,
+                sidebar_collapsed: false,
             }
         }
 
@@ -689,10 +737,162 @@ mod tests {
                             icons,
                             requests,
                             commands,
+                            sidebar_collapsed: false,
                         };
                         show(ui, state, &mut context, actions);
                     });
             })
+        }
+
+        /// One frame of the full Startup tab shell: collapsible sidebar plus
+        /// the central action toolbar and table.
+        fn run_shell(
+            &mut self,
+            events: Vec<egui::Event>,
+            width: f32,
+            height: f32,
+        ) -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, height),
+                )),
+                events,
+                ..Default::default()
+            };
+            let Self {
+                ctx,
+                state,
+                model,
+                icons,
+                requests,
+                commands,
+                actions,
+                elevated,
+                sidebar_width,
+                sidebar_collapsed,
+                ..
+            } = self;
+            let output = ctx.run_ui(input, |ui| {
+                let tokens = *theme::tokens(ui);
+                super::sidebar::show_panel(ui, state, sidebar_width, sidebar_collapsed, false);
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(tokens.canvas)
+                            .inner_margin(egui::Margin::symmetric(12, 10)),
+                    )
+                    .show(ui, |ui| {
+                        let mut context = StartupContext {
+                            elevated: *elevated,
+                            model,
+                            icons,
+                            requests,
+                            commands,
+                            sidebar_collapsed: *sidebar_collapsed,
+                        };
+                        show(ui, state, &mut context, actions);
+                    });
+            });
+            // Mirror `RbuApp::apply_startup_actions` for the collapse toggle.
+            let mut toggle = false;
+            actions.retain(|action| {
+                if matches!(action, StartupAction::ToggleSidebar) {
+                    toggle = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if toggle {
+                *sidebar_collapsed = !*sidebar_collapsed;
+            }
+            output
+        }
+
+        fn paint_shell(&mut self, width: f32, height: f32) -> Painted {
+            let _ = self.run_shell(Vec::new(), width, height);
+            let output = self.run_shell(Vec::new(), width, height);
+            assert!(
+                self.actions.is_empty(),
+                "a static render requests no actions: {:?}",
+                self.actions
+            );
+            let panel_right = width - 12.0;
+            let mut escaped = Vec::new();
+            let mut clipped = Vec::new();
+            for shape in &output.shapes {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    continue;
+                };
+                let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                let label = text.galley.text().to_owned();
+                if rect.right() > panel_right + 0.5 && shape.clip_rect.right() > panel_right + 0.5 {
+                    escaped.push(format!("{label:?} at {:.1}", rect.right()));
+                }
+                if rect.right() > shape.clip_rect.right() + 0.5
+                    || rect.bottom() > shape.clip_rect.bottom() + 0.5
+                {
+                    clipped.push(format!(
+                        "{label:?} at ({:.1}, {:.1}) past clip ({:.1}, {:.1})",
+                        rect.right(),
+                        rect.bottom(),
+                        shape.clip_rect.right(),
+                        shape.clip_rect.bottom()
+                    ));
+                }
+            }
+            let labels = crate::test_support::texts(&output.shapes)
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect();
+            Painted {
+                available: width - 24.0,
+                rows: self.state.row_count(),
+                escaped,
+                clipped,
+                labels,
+                shapes: output.shapes,
+            }
+        }
+
+        fn click_shell(&mut self, label: &str, nth: usize, width: f32, height: f32) {
+            let output = self.run_shell(Vec::new(), width, height);
+            let position = crate::test_support::texts(&output.shapes)
+                .into_iter()
+                .filter(|(text, _)| text == label)
+                .nth(nth)
+                .map(|(_, rect)| rect.center())
+                .unwrap_or_else(|| panic!("the shell paints {label:?}"));
+            let _ = self.run_shell(vec![egui::Event::PointerMoved(position)], width, height);
+            for pressed in [true, false] {
+                let _ = self.run_shell(
+                    vec![egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    width,
+                    height,
+                );
+            }
+        }
+
+        fn click_shell_at(&mut self, position: egui::Pos2, width: f32, height: f32) {
+            let _ = self.run_shell(vec![egui::Event::PointerMoved(position)], width, height);
+            for pressed in [true, false] {
+                let _ = self.run_shell(
+                    vec![egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    width,
+                    height,
+                );
+            }
         }
 
         /// Two passes paint the view, then the last output is audited.
@@ -767,57 +967,6 @@ mod tests {
             self.sent
                 .as_ref()
                 .map_or_else(Vec::new, |sent| sent.try_iter().collect())
-        }
-
-        /// Drags the separator immediately before `next_header` by `delta` px.
-        fn drag_header_boundary(&mut self, next_header: &str, delta: f32, width: f32, height: f32) {
-            let painted = self.paint(width, height);
-            let header = crate::test_support::texts(&painted.shapes)
-                .into_iter()
-                .find(|(text, _)| text == next_header)
-                .map(|(_, rect)| rect)
-                .unwrap_or_else(|| panic!("the table paints the {next_header:?} header"));
-            // Locate the resize handle by its hover cursor: the painted text
-            // origin includes cell padding, and sort-header padding differs
-            // between the plain and button headers.
-            let y = header.center().y;
-            let separator = (1..=24)
-                .map(|offset| header.left() - offset as f32)
-                .find(|&x| {
-                    let output = self.run(
-                        vec![egui::Event::PointerMoved(egui::pos2(x, y))],
-                        width,
-                        height,
-                    );
-                    output.platform_output.cursor_icon == egui::CursorIcon::ResizeColumn
-                })
-                .unwrap_or_else(|| panic!("no resize handle before {next_header:?}"));
-            let start = egui::pos2(separator, y);
-            let end = egui::pos2(start.x + delta, start.y);
-            let _ = self.run(vec![egui::Event::PointerMoved(start)], width, height);
-            let _ = self.run(
-                vec![egui::Event::PointerButton {
-                    pos: start,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                }],
-                width,
-                height,
-            );
-            let _ = self.run(vec![egui::Event::PointerMoved(end)], width, height);
-            let _ = self.run(vec![egui::Event::PointerMoved(end)], width, height);
-            let _ = self.run(
-                vec![egui::Event::PointerButton {
-                    pos: end,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                }],
-                width,
-                height,
-            );
-            let _ = self.paint(width, height);
         }
 
         /// Drops the receiving end, as a dead engine worker would.
@@ -920,6 +1069,7 @@ mod tests {
             state.filters = StartupFilters {
                 enabled: Some(false),
                 scope: Some(StartupScope::Machine),
+                ..StartupFilters::default()
             };
             state.sort = StartupSort {
                 column: StartupSortColumn::Command,
@@ -1101,9 +1251,9 @@ mod tests {
         let entry = &mut state.listing.as_mut().unwrap().entries[0];
         let mut model = app_model();
         assert!(super::uninstall_owner(entry, &model).is_none());
-        entry.launch_path = Some(r"C:\Users\Example\AppData\Roaming\Spotify\Spotify.exe".into());
+        entry.launch_path = Some(r"C:\__rbu_missing__\Spotify\Spotify.exe".into());
         let app_path = entry.launch_path.clone();
-        entry.launch_path = Some(r"C:\Users\Example\AppData\Roaming\Spotify\pwsh.exe".into());
+        entry.launch_path = Some(r"C:\__rbu_missing__\Spotify\pwsh.exe".into());
         assert!(super::uninstall_owner(entry, &model).is_none());
         entry.launch_path = app_path;
         let id = super::uninstall_owner(entry, &model).unwrap().id.clone();
@@ -1274,37 +1424,27 @@ mod tests {
     }
 
     #[test]
-    fn the_command_bar_wraps_at_960_and_collapses_to_one_row_when_wide() {
-        // At 960 the bar is two rows: the search field and the right-hand
-        // commands above, the chip groups below.
+    fn action_bar_keeps_commands_right_aligned_without_inline_search() {
         let narrow = painted(960.0, 600.0, ThemeSetting::Light, state());
-        let search = text_tops(&narrow.shapes, "Search startup entries…");
-        let chips = text_tops(&narrow.shapes, "Enabled");
-        assert!(!search.is_empty() && !chips.is_empty());
+        assert!(!narrow
+            .labels
+            .iter()
+            .any(|label| label == "Search startup entries…"));
+        let rescan = text_tops(&narrow.shapes, "Rescan");
+        let delete = text_tops(&narrow.shapes, "Remove entries");
+        assert!(!rescan.is_empty() && !delete.is_empty());
         assert!(
-            chips[0] > search[0] + 20.0,
-            "the chip row must wrap below the search field"
+            (rescan[0] - delete[0]).abs() < 6.0,
+            "commands share one row"
         );
         assert!(narrow.escaped.is_empty(), "{:?}", narrow.escaped);
         assert!(narrow.clipped.is_empty(), "{:?}", narrow.clipped);
-
-        // At the shared worst-case threshold, the chips sit beside the field.
-        // The harness applies a 24px horizontal frame margin, so add it back to
-        // give the toolbar exactly the shared single-row threshold.
-        let wide = painted(
-            crate::ui::toolbar::SINGLE_ROW_WIDTH + 24.0,
-            600.0,
-            ThemeSetting::Light,
-            state(),
-        );
-        let search = text_tops(&wide.shapes, "Search startup entries…");
-        let chips = text_tops(&wide.shapes, "Enabled");
-        assert!(
-            (chips[0] - search[0]).abs() < 6.0,
-            "the wide bar must stay on one row"
-        );
-        assert!(wide.escaped.is_empty(), "{:?}", wide.escaped);
-        assert!(wide.clipped.is_empty(), "{:?}", wide.clipped);
+        let rescan = crate::test_support::texts(&narrow.shapes)
+            .into_iter()
+            .find(|(text, _)| text == "Rescan")
+            .map(|(_, rect)| rect)
+            .expect("Rescan paints");
+        assert!(rescan.left() > 960.0 * 0.5, "actions stay on the right");
     }
 
     /// The row's 16px select box, skipping the header's select-all box.
@@ -1385,7 +1525,7 @@ mod tests {
     }
 
     #[test]
-    fn name_column_grows_with_the_window_while_command_stays_capped() {
+    fn name_stays_bounded_while_command_absorbs_extra_width() {
         // One harness, so the resize reflow sees the width change the way a
         // live window resize does instead of building a fresh table.
         let mut harness = Harness::new(state(), ThemeSetting::Light, false);
@@ -1395,98 +1535,26 @@ mod tests {
             header_left(&narrow.shapes, "Command") - header_left(&narrow.shapes, "Name");
         let wide_name = header_left(&wide.shapes, "Command") - header_left(&wide.shapes, "Name");
         assert!(
-            wide_name > narrow_name + 100.0,
-            "Name must take the leftover width: {narrow_name:.1} vs {wide_name:.1}"
+            wide_name <= NAME_MAX + 12.0,
+            "Name must stay bounded at {NAME_MAX}px: {wide_name:.1}"
+        );
+        assert!(
+            wide_name >= narrow_name,
+            "Name may grow only until its bound: {narrow_name:.1} vs {wide_name:.1}"
         );
         let narrow_command =
             header_left(&narrow.shapes, "App") - header_left(&narrow.shapes, "Command");
         let wide_command = header_left(&wide.shapes, "App") - header_left(&wide.shapes, "Command");
         assert!(
-            wide_command <= COMMAND_MAX + 2.0,
-            "Command must stay capped at {COMMAND_MAX}px: {wide_command:.1}"
+            wide_command > narrow_command + 150.0,
+            "Command must absorb the extra width: {narrow_command:.1} -> {wide_command:.1}"
         );
         assert!(
-            wide_command >= COMMAND_MIN - 2.0 && narrow_command >= COMMAND_MIN - 2.0,
-            "Command keeps its {COMMAND_MIN}px minimum: {narrow_command:.1} / {wide_command:.1}"
+            narrow_command >= 120.0 && wide_command >= 260.0,
+            "Command gets flexible room: {narrow_command:.1} / {wide_command:.1}"
         );
         assert!(narrow.escaped.is_empty(), "{:?}", narrow.escaped);
         assert!(wide.escaped.is_empty(), "{:?}", wide.escaped);
-    }
-
-    #[test]
-    fn user_resized_column_survives_a_window_width_change() {
-        let mut harness = Harness::new(state(), ThemeSetting::Light, false);
-        let initial = harness.paint(1400.0, 600.0);
-        let default_width =
-            header_left(&initial.shapes, "Source") - header_left(&initial.shapes, "App");
-
-        harness.drag_header_boundary("Source", 70.0, 1400.0, 600.0);
-        let dragged = harness.paint(1400.0, 600.0);
-        let dragged_width =
-            header_left(&dragged.shapes, "Source") - header_left(&dragged.shapes, "App");
-        assert!(
-            dragged_width > default_width + 40.0,
-            "the App column should follow the drag: {default_width:.1} -> {dragged_width:.1}"
-        );
-
-        // Shrinking the same table must keep the user's width instead of
-        // resetting it to the DESIGN.md defaults.
-        let narrow = harness.paint(960.0, 600.0);
-        let preserved_width =
-            header_left(&narrow.shapes, "Source") - header_left(&narrow.shapes, "App");
-        assert!(
-            preserved_width > default_width + 40.0,
-            "resizing reset the dragged App column: {default_width:.1} -> {preserved_width:.1}"
-        );
-        assert!(narrow.escaped.is_empty(), "{:?}", narrow.escaped);
-        assert!(narrow.clipped.is_empty(), "{:?}", narrow.clipped);
-        assert!(narrow.labels.iter().any(|label| label == "Command"));
-    }
-
-    #[test]
-    fn oversized_drag_clamps_at_the_narrow_table_edge() {
-        let mut harness = Harness::new(state(), ThemeSetting::Light, false);
-        let _ = harness.paint(1400.0, 600.0);
-        harness.drag_header_boundary("Source", 900.0, 1400.0, 600.0);
-        let narrow = harness.paint(960.0, 600.0);
-        assert!(narrow.escaped.is_empty(), "{:?}", narrow.escaped);
-        assert!(narrow.clipped.is_empty(), "{:?}", narrow.clipped);
-        assert!(
-            narrow.labels.iter().any(|label| label == "Command"),
-            "Command must stay visible after an oversized column drag: {:?}",
-            narrow.labels
-        );
-    }
-
-    #[test]
-    fn dragging_command_wide_stays_capped_and_cannot_starve_name() {
-        let mut harness = Harness::new(state(), ThemeSetting::Light, false);
-        let _ = harness.paint(1400.0, 600.0);
-        // Dragging the Command/App boundary widens Command; the column cap
-        // must stop it before it can crush the Name remainder.
-        harness.drag_header_boundary("App", 900.0, 1400.0, 600.0);
-        let painted = harness.paint(1400.0, 600.0);
-        assert!(painted.escaped.is_empty(), "{:?}", painted.escaped);
-        assert!(painted.clipped.is_empty(), "{:?}", painted.clipped);
-        assert!(
-            painted.labels.iter().any(|label| label == "Command"),
-            "Command must survive a wide drag: {:?}",
-            painted.labels
-        );
-        let command_width =
-            header_left(&painted.shapes, "App") - header_left(&painted.shapes, "Command");
-        // Header text origins include cell padding, so allow a few px on the
-        // measured boundary differences.
-        assert!(
-            (COMMAND_MIN - 8.0..=COMMAND_MAX + 8.0).contains(&command_width),
-            "Command must stay inside its {COMMAND_MIN}-{COMMAND_MAX}px band: {command_width:.1}"
-        );
-        let name_width =
-            header_left(&painted.shapes, "Command") - header_left(&painted.shapes, "Name");
-        assert!(
-            name_width >= NAME_MIN - 30.0,
-            "Name fell below its minimum after a wide Command drag: {name_width:.1}"
-        );
     }
 
     #[test]
@@ -1829,5 +1897,397 @@ mod tests {
             "confirmation title is 16px, {:.1}px tall",
             title.1.height()
         );
+    }
+
+    fn painted_pills_for_label(
+        shapes: &[egui::epaint::ClippedShape],
+        label: &str,
+    ) -> Vec<(egui::Rect, theme::PillColors)> {
+        let mut pills = Vec::new();
+        for clipped in shapes {
+            let egui::Shape::Text(text) = &clipped.shape else {
+                continue;
+            };
+            if text.galley.text() != label {
+                continue;
+            }
+            let text_rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+            let Some(rect) = shapes.iter().find_map(|candidate| match &candidate.shape {
+                egui::Shape::Rect(rect)
+                    if rect.corner_radius.nw == 9
+                        && (rect.rect.height() - 20.0).abs() < 0.1
+                        && rect.fill != egui::Color32::TRANSPARENT
+                        && rect.rect.contains(text_rect.center()) =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            }) else {
+                continue;
+            };
+            let fill = shapes
+                .iter()
+                .find_map(|candidate| match &candidate.shape {
+                    egui::Shape::Rect(shape) if shape.rect == rect && shape.stroke.width == 0.0 => {
+                        Some(shape.fill)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(egui::Color32::TRANSPARENT);
+            let border = shapes
+                .iter()
+                .find_map(|candidate| match &candidate.shape {
+                    egui::Shape::Rect(shape)
+                        if shape.rect == rect
+                            && (shape.stroke.width - 1.0).abs() < f32::EPSILON =>
+                    {
+                        Some(shape.stroke.color)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(egui::Color32::TRANSPARENT);
+            let color = text
+                .galley
+                .job
+                .sections
+                .first()
+                .map(|section| section.format.color)
+                .unwrap_or(text.fallback_color);
+            pills.push((
+                rect,
+                theme::PillColors {
+                    fill,
+                    border,
+                    text: color,
+                },
+            ));
+        }
+        pills
+    }
+
+    fn clean_listing() -> StartupListing {
+        let exe = std::env::current_exe().expect("current exe");
+        let command = format!("\"{}\" --autostart", exe.display());
+        let entries = [
+            ("Present", StartupSource::Run, StartupScope::User, true),
+            (
+                "Present Task",
+                StartupSource::ScheduledTask,
+                StartupScope::Machine,
+                false,
+            ),
+        ]
+        .into_iter()
+        .map(|(name, source, scope, enabled)| {
+            StartupEntry::new(
+                name,
+                command.clone(),
+                source,
+                scope,
+                enabled,
+                format!("{}:{}", source.tag(), name),
+            )
+        })
+        .collect();
+        StartupListing {
+            entries,
+            failures: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn startup_sidebar_renders_all_sections_without_clipping_in_both_themes() {
+        for theme_setting in [ThemeSetting::Light, ThemeSetting::Dark] {
+            for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
+                let mut harness = Harness::new(state(), theme_setting, false);
+                let painted = harness.paint_shell(width, height);
+                assert!(
+                    painted.escaped.is_empty(),
+                    "{theme_setting:?} {width}x{height} escaped: {:?}",
+                    painted.escaped
+                );
+                assert!(
+                    painted.clipped.is_empty(),
+                    "{theme_setting:?} {width}x{height} clipped: {:?}",
+                    painted.clipped
+                );
+                for expected in [
+                    "Search startup entries…",
+                    "STATUS",
+                    "SCOPE",
+                    "SOURCES",
+                    "COLOR LEGEND",
+                    "Enabled 2",
+                    "Disabled 2",
+                    "Warnings 4",
+                    "User 2",
+                    "Machine 2",
+                    "Run",
+                    "RunOnce",
+                    "Folder",
+                    "Task",
+                ] {
+                    assert!(
+                        painted.labels.iter().any(|label| label == expected),
+                        "{theme_setting:?} {width}x{height}: missing {expected:?}: {:?}",
+                        painted.labels
+                    );
+                }
+                assert_eq!(
+                    painted
+                        .labels
+                        .iter()
+                        .filter(|label| *label == "Only")
+                        .count(),
+                    4,
+                    "{theme_setting:?} {width}x{height}: one Only action per source row"
+                );
+                assert_eq!(painted.rows, 4);
+                assert!(!painted
+                    .labels
+                    .iter()
+                    .any(|label| label == "Clear filters (0)"));
+            }
+        }
+
+        // With every filter group active, Clear filters and the active pills
+        // still fit at the minimum viewport.
+        for theme_setting in [ThemeSetting::Light, ThemeSetting::Dark] {
+            let mut state = state();
+            state.filters.enabled = Some(true);
+            state.filters.warnings_only = true;
+            state.filters.scope = Some(StartupScope::User);
+            state.filters.only_source(StartupSource::Run);
+            let mut harness = Harness::new(state, theme_setting, false);
+            let painted = harness.paint_shell(960.0, 600.0);
+            assert!(painted.escaped.is_empty(), "{:?}", painted.escaped);
+            assert!(painted.clipped.is_empty(), "{:?}", painted.clipped);
+            assert!(
+                painted
+                    .labels
+                    .iter()
+                    .any(|label| label == "Clear filters (4)"),
+                "{theme_setting:?}: Clear filters count missing: {:?}",
+                painted.labels
+            );
+        }
+    }
+
+    #[test]
+    fn startup_sidebar_only_scope_status_and_clear_filters_drive_the_table() {
+        let mut harness = Harness::new(state(), ThemeSetting::Light, false);
+        let _ = harness.paint_shell(960.0, 600.0);
+        assert_eq!(harness.state.row_count(), 4);
+
+        harness.click_shell("Only", 0, 960.0, 600.0);
+        assert!(harness.state.filters.source_is_only(StartupSource::Run));
+        let _ = harness.paint_shell(960.0, 600.0);
+        assert_eq!(harness.state.row_count(), 1, "Only Run keeps one row");
+
+        harness.click_shell("Only", 0, 960.0, 600.0);
+        assert_eq!(harness.state.filters.sources, 0);
+        let _ = harness.paint_shell(960.0, 600.0);
+        assert_eq!(harness.state.row_count(), 4);
+
+        harness.click_shell("Enabled 2", 0, 960.0, 600.0);
+        assert_eq!(harness.state.filters.enabled, Some(true));
+        let filtered = harness.paint_shell(960.0, 600.0);
+        assert_eq!(harness.state.row_count(), 2);
+        assert!(filtered
+            .labels
+            .iter()
+            .any(|label| label == "Clear filters (1)"));
+
+        harness.click_shell("Clear filters (1)", 0, 960.0, 600.0);
+        assert_eq!(harness.state.filters, StartupFilters::default());
+        let _ = harness.paint_shell(960.0, 600.0);
+        assert_eq!(harness.state.row_count(), 4);
+    }
+
+    #[test]
+    fn startup_sidebar_collapse_toggle_collapses_and_restores_the_panel() {
+        let mut harness = Harness::new(state(), ThemeSetting::Light, false);
+        let expanded = harness.paint_shell(960.0, 600.0);
+        assert!(expanded.labels.iter().any(|label| label == "STATUS"));
+        assert!(!harness.sidebar_collapsed);
+
+        // The 28x28 toggle is the first control of the central action bar.
+        let toggle = egui::pos2(240.0 + 12.0 + 14.0, 10.0 + 14.0);
+        harness.click_shell_at(toggle, 960.0, 600.0);
+        assert!(harness.sidebar_collapsed, "clicking the toggle collapses");
+        let collapsed = harness.paint_shell(960.0, 600.0);
+        assert!(!collapsed.labels.iter().any(|label| label == "STATUS"));
+        assert!(!collapsed
+            .labels
+            .iter()
+            .any(|label| label == "Search startup entries…"));
+        assert!(collapsed.labels.iter().any(|label| label == "Rescan"));
+        assert!(collapsed.escaped.is_empty(), "{:?}", collapsed.escaped);
+        assert!(collapsed.clipped.is_empty(), "{:?}", collapsed.clipped);
+
+        harness.click_shell_at(egui::pos2(12.0 + 14.0, 10.0 + 14.0), 960.0, 600.0);
+        assert!(!harness.sidebar_collapsed, "clicking again expands");
+        let restored = harness.paint_shell(960.0, 600.0);
+        assert!(restored.labels.iter().any(|label| label == "STATUS"));
+        assert!(restored.clipped.is_empty(), "{:?}", restored.clipped);
+    }
+
+    #[test]
+    fn startup_sidebar_and_table_pills_resolve_identical_triplets_in_both_themes() {
+        for theme_setting in [ThemeSetting::Light, ThemeSetting::Dark] {
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let mut harness = Harness::new(state(), theme_setting, false);
+            let painted = harness.paint_shell(960.0, 600.0);
+            for source in crate::state::startup::STARTUP_SOURCES {
+                let label = crate::state::startup::source_label(source);
+                let pills = painted_pills_for_label(&painted.shapes, label);
+                let (sidebar, table): (Vec<_>, Vec<_>) = pills
+                    .into_iter()
+                    .partition(|(rect, _)| rect.center().x < 240.0);
+                assert_eq!(sidebar.len(), 1, "{theme_setting:?} sidebar {label}");
+                assert_eq!(table.len(), 1, "{theme_setting:?} table {label}");
+                let expected = tokens.startup_source_pill(source);
+                assert_eq!(
+                    sidebar[0].1, expected,
+                    "{theme_setting:?} sidebar {label} Source triplet"
+                );
+                assert_eq!(
+                    table[0].1, expected,
+                    "{theme_setting:?} table {label} Source triplet"
+                );
+                assert_eq!(sidebar[0].1, table[0].1);
+            }
+
+            for (scope, active_tokens) in [
+                (StartupScope::User, Some(StartupScope::User)),
+                (StartupScope::Machine, Some(StartupScope::Machine)),
+            ] {
+                harness.state.filters.scope = active_tokens;
+                let painted = harness.paint_shell(960.0, 600.0);
+                let label = crate::state::startup::scope_label(scope);
+                // The sidebar pill includes its live count; the table pill is
+                // the bare scope label. They must still resolve the same triplet.
+                let pills = painted_pills_for_label(&painted.shapes, &format!("{label} 2"));
+                let (sidebar, _): (Vec<_>, Vec<_>) = pills
+                    .into_iter()
+                    .partition(|(rect, _)| rect.center().x < 240.0);
+                let table = painted_pills_for_label(&painted.shapes, label);
+                assert_eq!(sidebar.len(), 1, "{theme_setting:?} sidebar {label}");
+                assert!(
+                    table.len() >= 2,
+                    "{theme_setting:?} table {label} pills: {}",
+                    table.len()
+                );
+                let expected = tokens.startup_scope_pill(scope);
+                assert_eq!(
+                    sidebar[0].1, expected,
+                    "{theme_setting:?} active sidebar {label} Scope triplet"
+                );
+                for (_, pill) in &table {
+                    assert_eq!(
+                        *pill, expected,
+                        "{theme_setting:?} table {label} Scope triplet"
+                    );
+                    assert_eq!(sidebar[0].1, *pill);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn startup_warnings_banner_renders_full_width_and_hides_when_empty() {
+        for theme_setting in [ThemeSetting::Light, ThemeSetting::Dark] {
+            let dark = theme_setting == ThemeSetting::Dark;
+            let tokens = theme::tokens_for(dark);
+
+            let mut clean_state = StartupUiState::default();
+            clean_state.set_listing(clean_listing());
+            assert_eq!(clean_state.warning_count(), 0);
+            let mut clean_harness = Harness::new(clean_state, theme_setting, false);
+            let clean = clean_harness.paint_shell(960.0, 600.0);
+            assert!(
+                !clean
+                    .labels
+                    .iter()
+                    .any(|label| label.starts_with("Startup warnings")),
+                "{theme_setting:?}: clean listing must hide the banner"
+            );
+            assert!(
+                !clean
+                    .labels
+                    .iter()
+                    .any(|label| label.starts_with("Warnings ")),
+                "{theme_setting:?}: clean listing must hide the Warnings quick filter"
+            );
+
+            let mut listing = clean_listing();
+            listing.failures.push(StartupFailure {
+                source: StartupSource::Run,
+                message: "Denied".to_owned(),
+            });
+            listing.failures.push(StartupFailure {
+                source: StartupSource::ScheduledTask,
+                message: "Timed out".to_owned(),
+            });
+            let mut warn_state = StartupUiState::default();
+            warn_state.set_listing(listing);
+            let mut warn_harness = Harness::new(warn_state, theme_setting, false);
+            let painted = warn_harness.paint_shell(960.0, 600.0);
+            assert!(painted.escaped.is_empty(), "{:?}", painted.escaped);
+            assert!(painted.clipped.is_empty(), "{:?}", painted.clipped);
+            let title = crate::test_support::texts(&painted.shapes)
+                .into_iter()
+                .find(|(label, _)| label == "Startup warnings (2)")
+                .expect("warnings banner title paints")
+                .1;
+            let banner = painted
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect)
+                        if rect.fill == tokens.warning_soft
+                            && rect.stroke.color == tokens.warning_border
+                            && (rect.stroke.width - 1.0).abs() < f32::EPSILON
+                            && rect.rect.width() > 300.0 =>
+                    {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                })
+                .expect("full-width warning surface paints");
+            assert!(
+                banner.width() > 960.0 - 240.0 - 60.0,
+                "{theme_setting:?}: banner must span the right pane: {banner:?}"
+            );
+            assert!(
+                banner.left() > 240.0,
+                "{theme_setting:?}: banner must sit inside the right pane: {banner:?}"
+            );
+            let name_header = crate::test_support::texts(&painted.shapes)
+                .into_iter()
+                .find(|(label, _)| label == "Name")
+                .expect("table header paints")
+                .1;
+            assert!(
+                banner.bottom() < name_header.top() + 1.0,
+                "{theme_setting:?}: banner must sit above the table card: {banner:?} vs {name_header:?}"
+            );
+            assert!(title.top() > banner.top() && title.bottom() < banner.bottom());
+
+            warn_harness.click_shell("Startup warnings (2)", 0, 960.0, 600.0);
+            let expanded = warn_harness.paint_shell(960.0, 600.0);
+            assert!(
+                expanded.labels.iter().any(|label| label == "Run: Denied"),
+                "{theme_setting:?}: warning details expand: {:?}",
+                expanded.labels
+            );
+            assert!(
+                expanded
+                    .labels
+                    .iter()
+                    .any(|label| label == "Scheduled task: Timed out"),
+                "{theme_setting:?}: second warning detail expands"
+            );
+        }
     }
 }

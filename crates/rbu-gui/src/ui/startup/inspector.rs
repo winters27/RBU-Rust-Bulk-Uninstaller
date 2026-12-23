@@ -426,6 +426,7 @@ mod tests {
                     icons,
                     requests,
                     commands,
+                    sidebar_collapsed: false,
                 };
                 show(ui, entry, owner, state, &mut context, actions);
             })

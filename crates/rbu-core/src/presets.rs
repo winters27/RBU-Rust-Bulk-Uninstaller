@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{AppEntry, AppSource, InstallerType};
 
+pub use crate::bcul::{import_bcul, BculIgnoredRule, BculImportResult, MAX_BCUL_BYTES};
+
 pub const RBUL_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +91,8 @@ fn normalized_source(source: AppSource) -> &'static str {
         AppSource::Ea => "ea",
         AppSource::Ubisoft => "ubisoft",
         AppSource::Orphaned => "orphaned",
+        AppSource::WindowsFeature => "windows-feature",
+        AppSource::WindowsUpdate => "windows-update",
     }
 }
 

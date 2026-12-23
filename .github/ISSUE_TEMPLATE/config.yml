@@ -1,1 +1,8 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
+contact_links:
+  - name: Releases & Downloads
+    url: https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/latest
+    about: Download the latest RBU installer or portable ZIP.
+  - name: Changelog
+    url: https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/blob/main/CHANGELOG.md
+    about: Review changes, fixes, and upgrade notes for each release.

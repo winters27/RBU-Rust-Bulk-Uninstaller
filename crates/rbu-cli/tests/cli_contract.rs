@@ -250,17 +250,17 @@ fn update_apply_conflicts_with_check_and_dry_run() {
 fn uninstall_help_documents_the_opt_in_reboot_fallback() {
     let help = run(&["uninstall", "--help"]);
     assert_eq!(code(&help), 0);
+    let stdout = String::from_utf8_lossy(&help.stdout);
     assert!(
-        String::from_utf8_lossy(&help.stdout).contains("--schedule-reboot-delete"),
-        "uninstall help must document the opt-in reboot fallback: {}",
-        String::from_utf8_lossy(&help.stdout)
+        stdout.contains("--delete-on-reboot"),
+        "uninstall help must document the opt-in reboot fallback: {stdout}"
     );
 }
 
 #[test]
 fn reboot_fallback_requires_leftover_cleanup() {
     // Nothing to schedule unless the run also asks for leftover cleanup.
-    let output = run(&["uninstall", "--schedule-reboot-delete", "--json", "app-1"]);
+    let output = run(&["uninstall", "--delete-on-reboot", "--json", "app-1"]);
     assert_eq!(code(&output), 2);
     assert!(output.stdout.is_empty(), "usage errors never emit JSON");
     assert!(

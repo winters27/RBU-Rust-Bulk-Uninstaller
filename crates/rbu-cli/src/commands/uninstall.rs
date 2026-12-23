@@ -3,9 +3,9 @@ use std::io::IsTerminal;
 use std::path::Path;
 
 use rbu_core::{
-    CleanupEngine, CleanupOptions, CleanupReport, ConfidenceLevel, DeleteMode, JunkReport,
-    QueueControl, QueueEvent, QueueEvents, QueueItemStatus, QueueResult, QueueSummary, RunnerDeps,
-    UninstallOptions, UninstallQueue,
+    CleanupEngine, CleanupOptions, CleanupReport, CleanupSummary, ConfidenceLevel, DeleteMode,
+    JunkReport, QueueControl, QueueEvent, QueueEvents, QueueItemStatus, QueueResult, QueueSummary,
+    RunnerDeps, UninstallOptions, UninstallQueue,
 };
 use serde::Serialize;
 
@@ -17,17 +17,28 @@ use crate::output;
 #[derive(Serialize)]
 struct UninstallOutput {
     uninstall: QueueSummary,
-    cleanup: Option<CleanupReport>,
+    cleanup: Option<CleanupView>,
     junk: Option<JunkReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     preset: Option<PresetOutput>,
 }
 
 #[derive(Serialize)]
+struct CleanupView {
+    #[serde(flatten)]
+    report: CleanupReport,
+    summary: CleanupSummary,
+}
+
+#[derive(Serialize)]
 struct PresetOutput {
     name: Option<String>,
+    format: &'static str,
     matched: usize,
     missing: Vec<String>,
+    unmatched_rules: Vec<String>,
+    ignored_rules: Vec<rbu_core::BculIgnoredRule>,
+    ignored_count: usize,
 }
 
 pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, CommandError> {
@@ -54,20 +65,47 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
     }
 
     let mut preset_output = None;
-    let selected = if let Some(path) = args.preset.as_deref() {
-        let (name, selected, missing) = load_preset_selection(path, &discovered.apps, args.json)?;
-        if !missing.is_empty() && !args.json {
+    let mut selected = if let Some(path) = args.preset.as_deref() {
+        let loaded = load_preset_selection(path, &discovered.apps, args.json)?;
+        if loaded.format == "bcul" {
+            if !args.json {
+                eprintln!(
+                    ".bcul import: {} installed app(s) matched",
+                    loaded.selected.len()
+                );
+                if !loaded.unmatched_rules.is_empty() {
+                    eprintln!(
+                        "warning: .bcul rule(s) matched no installed app: {}",
+                        loaded.unmatched_rules.join(", ")
+                    );
+                }
+                if !loaded.ignored_rules.is_empty() {
+                    eprintln!(
+                        "info: {} command/unsupported .bcul rule(s) safely ignored; RBU only uses its own freshly discovered uninstall commands",
+                        loaded.ignored_rules.len()
+                    );
+                    for rule in &loaded.ignored_rules {
+                        eprintln!("  - {}: {}", rule.rule, rule.reason);
+                    }
+                }
+            }
+        } else if !loaded.missing.is_empty() && !args.json {
             eprintln!(
                 "warning: preset app(s) not installed: {}",
-                missing.join(", ")
+                loaded.missing.join(", ")
             );
         }
+        let ignored_count = loaded.ignored_rules.len();
         preset_output = Some(PresetOutput {
-            name,
-            matched: selected.len(),
-            missing,
+            name: loaded.name,
+            format: loaded.format,
+            matched: loaded.selected.len(),
+            missing: loaded.missing,
+            unmatched_rules: loaded.unmatched_rules,
+            ignored_rules: loaded.ignored_rules,
+            ignored_count,
         });
-        selected
+        loaded.selected
     } else {
         let target_ids = target_ids.expect("explicit targets resolved above");
         let by_id: HashMap<String, rbu_core::AppEntry> = discovered
@@ -96,6 +134,15 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
         }
         selected
     };
+    if let Some(source) = args.source {
+        selected.retain(|app| app.source == source);
+        if selected.is_empty() {
+            return Err(CommandError::fatal(
+                format!("no selected applications match source {source:?}"),
+                args.json,
+            ));
+        }
+    }
 
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let options = uninstall_options(&args, interactive);
@@ -133,7 +180,7 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
         Some(run_cleanup(
             level,
             args.dry_run,
-            args.schedule_reboot_delete,
+            args.delete_on_reboot,
             args.include_app_data,
             &discovered.apps,
             &summary,
@@ -151,7 +198,10 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
         output::print_json(
             &UninstallOutput {
                 uninstall: summary,
-                cleanup: cleanup_report,
+                cleanup: cleanup_report.map(|report| CleanupView {
+                    summary: report.summary(),
+                    report,
+                }),
                 junk,
                 preset: preset_output,
             },
@@ -203,13 +253,73 @@ fn select_preset_apps(
     (selected, resolution.missing)
 }
 
-type LoadedPresetSelection = (Option<String>, Vec<rbu_core::AppEntry>, Vec<String>);
+struct LoadedPresetSelection {
+    name: Option<String>,
+    format: &'static str,
+    selected: Vec<rbu_core::AppEntry>,
+    missing: Vec<String>,
+    unmatched_rules: Vec<String>,
+    ignored_rules: Vec<rbu_core::BculIgnoredRule>,
+}
 
 fn load_preset_selection(
     path: &Path,
     apps: &[rbu_core::AppEntry],
     json: bool,
 ) -> Result<LoadedPresetSelection, CommandError> {
+    let is_bcul = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("bcul"));
+    if is_bcul {
+        let metadata = std::fs::metadata(path).map_err(|error| {
+            CommandError::fatal(
+                format!("failed to read .bcul list {}: {error}", path.display()),
+                json,
+            )
+        })?;
+        if metadata.len() > rbu_core::MAX_BCUL_BYTES as u64 {
+            return Err(CommandError::fatal(
+                format!(
+                    ".bcul file is too large ({} bytes); maximum is {} bytes",
+                    metadata.len(),
+                    rbu_core::MAX_BCUL_BYTES
+                ),
+                json,
+            ));
+        }
+        let bytes = std::fs::read(path).map_err(|error| {
+            CommandError::fatal(
+                format!("failed to read .bcul list {}: {error}", path.display()),
+                json,
+            )
+        })?;
+        let result = rbu_core::import_bcul(&bytes, apps)
+            .map_err(|error| CommandError::fatal(error, json))?;
+        let selected: Vec<rbu_core::AppEntry> = result
+            .matched_ids
+            .iter()
+            .filter_map(|id| apps.iter().find(|app| app.id == *id))
+            .cloned()
+            .collect();
+        if selected.is_empty() {
+            return Err(CommandError::fatal(
+                "bcul list matched no installed applications",
+                json,
+            ));
+        }
+        return Ok(LoadedPresetSelection {
+            name: path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(ToOwned::to_owned),
+            format: "bcul",
+            selected,
+            missing: Vec::new(),
+            unmatched_rules: result.unmatched_rules,
+            ignored_rules: result.ignored_rules,
+        });
+    }
     let text = std::fs::read_to_string(path).map_err(|error| {
         CommandError::fatal(
             format!("failed to read preset {}: {error}", path.display()),
@@ -225,7 +335,14 @@ fn load_preset_selection(
             json,
         ));
     }
-    Ok((preset.name, selected, missing))
+    Ok(LoadedPresetSelection {
+        name: preset.name,
+        format: "rbul",
+        selected,
+        missing,
+        unmatched_rules: Vec::new(),
+        ignored_rules: Vec::new(),
+    })
 }
 
 /// Translate the command-line flags into the queue options the core runner
@@ -340,7 +457,7 @@ fn cleanup_status_label(status: rbu_core::CleanupStatus) -> &'static str {
     match status {
         rbu_core::CleanupStatus::Cleaned => "cleaned",
         rbu_core::CleanupStatus::Recycled => "recycled",
-        rbu_core::CleanupStatus::ScheduledForReboot => "scheduled for reboot",
+        rbu_core::CleanupStatus::ScheduledOnReboot => "scheduled for reboot",
         rbu_core::CleanupStatus::Skipped => "skipped",
         rbu_core::CleanupStatus::Failed => "failed",
         rbu_core::CleanupStatus::DryRun => "dry run",
@@ -382,7 +499,7 @@ fn junk_partition(
 fn run_cleanup(
     level: ConfidenceLevel,
     dry_run: bool,
-    schedule_reboot_delete: bool,
+    delete_on_reboot: bool,
     include_app_data: bool,
     apps: &[rbu_core::AppEntry],
     summary: &QueueSummary,
@@ -396,15 +513,14 @@ fn run_cleanup(
         .local_appdata
         .as_ref()
         .map(|root: &std::path::PathBuf| {
-            root.join("rbu")
-                .join("backups")
+            rbu_core::footprint::backups_root_in(root)
                 .join(format!("uninstall-{}", crate::commands::unix_seconds()))
         });
     let options = CleanupOptions {
         min_confidence: level,
         allow_questionable: level <= ConfidenceLevel::Questionable,
         delete_mode: DeleteMode::RecycleBin,
-        schedule_reboot_delete,
+        delete_on_reboot,
         include_app_data,
         backup_root,
         dry_run,
@@ -446,7 +562,7 @@ fn status_for(
         return ExitStatus::Partial;
     }
     // Nothing failed, but the machine is not clean until Windows restarts.
-    if cleanup.is_some_and(rbu_core::CleanupReport::requires_reboot) {
+    if cleanup.is_some_and(rbu_core::CleanupReport::reboot_recommended) {
         return ExitStatus::Reboot;
     }
     if summary.reboot_required() > 0 {
@@ -486,12 +602,12 @@ fn print_text_summary(
             .filter(|item| item.message == "application data requires explicit selection")
             .count();
         if kept > 0 {
-            println!("Kept {kept} application data folder(s). Review their contents before using --include-app-data.");
+            text.push_str(&format!("Kept {kept} application data folder(s). Review their contents before using --include-app-data.\n"));
         }
-        if cleanup.requires_reboot() {
+        if cleanup.reboot_recommended() {
             text.push_str(&format!(
-                "\n{} item(s) scheduled for deletion on reboot; restart Windows to finish\n",
-                cleanup.scheduled_for_reboot()
+                "\n{} item(s) scheduled for deletion on reboot; restart Windows to complete removal (RBU will not reboot automatically)\n",
+                cleanup.scheduled_on_reboot()
             ));
         }
         if let Some(directory) = &cleanup.backup_directory {
@@ -606,12 +722,13 @@ mod tests {
         let mut args = UninstallArgs {
             targets: vec!["app-1".into()],
             preset: None,
+            source: None,
             quiet: false,
             remove_junk: None,
             include_app_data: false,
             restore_point: false,
             kill_locking: false,
-            schedule_reboot_delete: false,
+            delete_on_reboot: false,
             dry_run: false,
             json: false,
         };
@@ -626,12 +743,13 @@ mod tests {
         let args = UninstallArgs {
             targets: vec!["app-1".into()],
             preset: None,
+            source: None,
             quiet: false,
             remove_junk: None,
             include_app_data: false,
             restore_point: false,
             kill_locking: false,
-            schedule_reboot_delete: false,
+            delete_on_reboot: false,
             dry_run: false,
             json: false,
         };
@@ -685,11 +803,14 @@ mod tests {
             r#"{"version":1,"name":"Filtered","filters":{"names":["app-2"]}}"#,
         )
         .unwrap();
-        let (name, selected, missing) = load_preset_selection(&path, &apps, true).unwrap();
-        assert_eq!(name.as_deref(), Some("Filtered"));
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].id, "app-2");
-        assert!(missing.is_empty());
+        let loaded = load_preset_selection(&path, &apps, true).unwrap();
+        assert_eq!(loaded.name.as_deref(), Some("Filtered"));
+        assert_eq!(loaded.format, "rbul");
+        assert_eq!(loaded.selected.len(), 1);
+        assert_eq!(loaded.selected[0].id, "app-2");
+        assert!(loaded.missing.is_empty());
+        assert!(loaded.unmatched_rules.is_empty());
+        assert!(loaded.ignored_rules.is_empty());
 
         // Unknown hook/command JSON fields are ignored, never executed.
         std::fs::write(
@@ -697,9 +818,9 @@ mod tests {
             r#"{"version":1,"apps":[{"id":"app-1","name":"app-1"},{"id":"gone","name":"Gone"}],"hooks":{"pre":"calc.exe"}}"#,
         )
         .unwrap();
-        let (_, selected, missing) = load_preset_selection(&path, &apps, true).unwrap();
-        assert_eq!(selected[0].id, "app-1");
-        assert_eq!(missing, vec!["Gone".to_string()]);
+        let loaded = load_preset_selection(&path, &apps, true).unwrap();
+        assert_eq!(loaded.selected[0].id, "app-1");
+        assert_eq!(loaded.missing, vec!["Gone".to_string()]);
 
         for raw in [
             r#"{"version":2,"apps":[{"id":"app-1","name":"app-1"}]}"#,
@@ -721,5 +842,92 @@ mod tests {
         assert!(load_preset_selection(&path, &apps, true).is_err());
         assert!(load_preset_selection(&dir.join("missing.rbul"), &apps, true).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bcul_loader_accepts_safe_rules_reports_unmatched_and_ignores_commands() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rbu-bcul-cli-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let apps = vec![app("app-1"), app("app-2")];
+        let path = dir.join("devices.bcul");
+        let xml = "\u{feff}<?xml version=\"1.0\"?><UninstallList><Filters>\
+            <Filter><Name>keep one</Name><Exclude>false</Exclude><ComparisonTargetId>RegistryKeyName</ComparisonTargetId><ComparisonMethod>Equals</ComparisonMethod><FilterText>app-1</FilterText></Filter>\
+            <Filter><Name>missing rule</Name><ComparisonTargetId>DisplayName</ComparisonTargetId><ComparisonMethod>Contains</ComparisonMethod><FilterText>No Such App</FilterText></Filter>\
+            <Filter><Name>danger</Name><ComparisonTargetId>UninstallString</ComparisonTargetId><ComparisonMethod>Contains</ComparisonMethod><FilterText>calc.exe</FilterText><Command>evil.exe</Command></Filter>\
+            </Filters><UninstallString>calc.exe</UninstallString></UninstallList>";
+        std::fs::write(&path, xml).unwrap();
+        let loaded = load_preset_selection(&path, &apps, true).unwrap();
+        assert_eq!(loaded.format, "bcul");
+        assert_eq!(loaded.selected.len(), 1);
+        assert_eq!(loaded.selected[0].id, "app-1");
+        assert!(loaded.missing.is_empty());
+        assert_eq!(loaded.unmatched_rules, vec!["missing rule".to_string()]);
+        assert!(loaded.ignored_rules.iter().any(|rule| rule
+            .reason
+            .contains("UninstallString target skipped for safety")));
+        assert!(loaded
+            .ignored_rules
+            .iter()
+            .any(|rule| rule.reason.contains("Command field ignored for safety")));
+        assert!(!format!("{:?}", loaded.ignored_rules).contains("evil.exe"));
+        assert!(!format!("{:?}", loaded.ignored_rules).contains("calc.exe"));
+
+        std::fs::write(
+            &path,
+            "<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><UninstallList/>",
+        )
+        .unwrap();
+        assert!(load_preset_selection(&path, &apps, true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_json_reports_scheduled_on_reboot_distinctly() {
+        let paths = vec![
+            std::path::PathBuf::from(r"C:\Program Files\Demo\demo.exe"),
+            std::path::PathBuf::from(r"C:\Program Files\Demo"),
+        ];
+        let report = CleanupReport {
+            results: vec![rbu_core::CleanupResult {
+                candidate_id: "junk:locked".into(),
+                kind: rbu_core::JunkKind::InstallDirectory,
+                display: r"C:\Program Files\Demo".into(),
+                status: rbu_core::CleanupStatus::ScheduledOnReboot,
+                message: "locked; 2 path(s) scheduled for deletion on reboot".into(),
+            }],
+            scheduled_on_reboot_paths: paths.clone(),
+            ..CleanupReport::default()
+        };
+        let view = CleanupView {
+            summary: report.summary(),
+            report,
+        };
+        let json = serde_json::to_value(&view).unwrap();
+
+        assert_eq!(json["results"][0]["status"], "scheduled_on_reboot");
+        assert_eq!(json["summary"]["deleted"], 0);
+        assert_eq!(json["summary"]["failed"], 0);
+        assert_eq!(json["summary"]["scheduled_on_reboot"]["count"], 1);
+        assert_eq!(
+            json["summary"]["scheduled_on_reboot"]["reboot_recommended"],
+            true
+        );
+        assert_eq!(
+            json["summary"]["scheduled_on_reboot"]["paths"]
+                .as_array()
+                .unwrap()
+                .len(),
+            paths.len()
+        );
+        assert_eq!(
+            status_for(&QueueSummary::default(), Some(&view.report), false),
+            ExitStatus::Reboot
+        );
     }
 }

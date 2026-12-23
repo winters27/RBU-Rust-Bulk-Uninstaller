@@ -55,6 +55,10 @@ fn main() -> ExitCode {
             return ExitCode::from(code as u8);
         }
     };
+    if !matches!(&cli.command, cli::Command::SelfClean(_)) {
+        // `self-clean --dry-run` must not mutate anything, including staging.
+        let _ = rbu_win32::cleanup_stale_update_temp();
+    }
 
     let context = Context::new(cli.verify_signatures);
     for (folder, error) in &context.known_folder_failures {

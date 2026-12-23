@@ -5,6 +5,7 @@
 //! This crate contains no platform-specific code. All operating-system access
 //! is expressed through the traits in [`ports`] and implemented by `rbu-win32`.
 
+pub mod bcul;
 pub mod command;
 pub mod csv;
 pub mod dead_registry;
@@ -12,6 +13,7 @@ pub mod dedupe;
 pub mod engine;
 pub mod error;
 pub mod export;
+pub mod footprint;
 pub mod force;
 pub mod heuristics;
 pub mod hooks;
@@ -36,6 +38,7 @@ pub mod util;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub use bcul::{import_bcul, BculIgnoredRule, BculImportResult, MAX_BCUL_BYTES};
 pub use command::{
     parse_command, preview_with_override, quiet_override_tokens, quote_argument,
     resolve_executable, uninstaller_executable, CommandArgument, CommandSpec, ParsedCommand,
@@ -49,25 +52,27 @@ pub use error::ProviderError;
 pub use export::{
     app_id_list, csv_bytes, installer_name, json_bytes, parse_app_id_list, source_name,
 };
+pub use footprint::{rbu_local_dir, CleanupMode, CleanupRoots, FootprintCategory, SelfCleanReport};
 pub use force::{force_eligibility, ForceIneligibility};
 pub use heuristics::InstallerHeuristics;
 pub use hooks::{run_hook, validate_hook, HookConfig, HookOutcome, HookPhase};
 pub use junk::{
-    CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus, JunkCandidate,
-    JunkFailure, JunkKind, JunkReport, JunkScanner,
+    CleanupEngine, CleanupOptions, CleanupReport, CleanupResult, CleanupStatus, CleanupSummary,
+    JunkCandidate, JunkFailure, JunkKind, JunkReport, JunkScanner, ScheduledOnRebootSummary,
 };
 pub use model::{
     AppEntry, AppSource, Architecture, CertificateStatus, DiscoveryReport, InstallerType,
     ProviderFailure, QuietSupport,
 };
-pub use paths::{rbu_local_dir, SystemPaths};
+pub use paths::SystemPaths;
 pub use ports::{
     AppProvider, AppxPackageInfo, AppxPackageSource, DeleteMode, DirEntryInfo, DirEntryMeta,
     ElevationError, ElevationService, FileRemover, FileSystem, FileWriter, KnownFolder,
-    KnownFolderError, KnownFolders, MsiProduct, MsiProductSource, RealFileSystem, RealFileWriter,
-    RegistryData, RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryValue,
-    RegistryValueKind, RegistryView, RegistryWriter, RemoveError, RemoveOutcome, RestorePointError,
-    RestorePointService, ShortcutError, ShortcutResolver, SignatureVerifier,
+    KnownFolderError, KnownFolders, MsiProduct, MsiProductSource, OptionalFeatureInfo,
+    OptionalFeatureSource, RealFileSystem, RealFileWriter, RegistryData, RegistryError,
+    RegistryHive, RegistryKey, RegistryReader, RegistryValue, RegistryValueKind, RegistryView,
+    RegistryWriter, RemoveError, RemoveOutcome, RestorePointError, RestorePointService,
+    ShortcutError, ShortcutResolver, SignatureVerifier, WindowsUpdateInfo, WindowsUpdateSource,
 };
 pub use presets::{
     parse_preset_json, resolve_preset, PresetApp, PresetFilters, PresetResolution, RbulPreset,

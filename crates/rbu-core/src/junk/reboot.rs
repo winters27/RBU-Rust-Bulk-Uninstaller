@@ -41,7 +41,7 @@ impl RebootScheduleReport {
             && self
                 .failures
                 .iter()
-                .all(|failure| failure.kind == RebootDeleteErrorKind::ElevationRequired)
+                .all(|failure| failure.kind == RebootDeleteErrorKind::RequiresElevation)
     }
 }
 
@@ -97,18 +97,12 @@ impl RebootScheduler {
                 }
                 continue;
             }
-            // Checked before descending: a junction queued for boot-time
-            // deletion would take its target's contents with it.
+            // A reparse point is queued as a leaf and never expanded: the
+            // kernel removes the link itself at boot, not the target tree.
             if self.fs.is_reparse_point(&current) {
-                report.failures.push(RebootScheduleFailure {
-                    kind: RebootDeleteErrorKind::ReparsePoint,
-                    message: format!(
-                        "refusing to schedule the reparse point {} for deletion",
-                        current.display()
-                    ),
-                    path: current,
-                });
-                mark_parent(&mut compromised, depth);
+                if !self.schedule_one(&current, &mut report) {
+                    mark_parent(&mut compromised, depth);
+                }
                 continue;
             }
             let children = if self.fs.is_dir(&current) {
@@ -273,19 +267,25 @@ mod tests {
     }
 
     #[test]
-    fn a_reparse_point_is_rejected_and_its_target_is_never_scheduled() {
+    fn a_reparse_point_is_scheduled_itself_without_traversing_its_target() {
         let fs = InMemoryFileSystem::new()
             .with_dir(r"C:\Program Files\Demo")
-            .with_reparse_point(r"C:\Program Files\Demo\linked");
+            .with_reparse_point(r"C:\Program Files\Demo\linked")
+            .with_file(r"C:\Program Files\Demo\linked\secret.txt", b"secret");
         let deleter = Arc::new(RecordingDeleter::default());
 
         let report = RebootScheduler::new(Arc::new(fs), deleter.clone())
             .schedule(Path::new(r"C:\Program Files\Demo"));
 
-        assert_eq!(report.failures.len(), 1);
-        assert_eq!(report.failures[0].kind, RebootDeleteErrorKind::ReparsePoint);
-        assert!(!report.scheduled.iter().any(|path| path.ends_with("linked")));
-        assert!(!deleter.order().contains(&"linked".to_owned()));
+        assert!(report.failures.is_empty(), "{report:?}");
+        assert_eq!(deleter.order(), vec!["linked", "Demo"]);
+        assert!(
+            !report
+                .scheduled
+                .iter()
+                .any(|path| path.ends_with("secret.txt")),
+            "nothing behind a reparse point may be queued: {report:?}"
+        );
     }
 
     /// A directory chain `levels` deep below `root`, without the leaf file.
@@ -322,19 +322,16 @@ mod tests {
             "the message must name the limit: {}",
             too_large[0].message
         );
-        // Reparse rejection still holds beside the refusal.
-        assert!(report
-            .failures
-            .iter()
-            .any(|failure| failure.kind == RebootDeleteErrorKind::ReparsePoint));
+        // The reparse point is queued as a leaf, never expanded.
+        assert!(report.scheduled.iter().any(|path| path.ends_with("linked")));
         // Nothing past the cap is queued, and the rest keeps the order.
         assert!(!report
             .scheduled
             .iter()
             .any(|path| path.ends_with("leaf.exe")));
-        assert_eq!(deleter.order(), vec!["a-first.txt", "z-last.txt"]);
-        // The root holds a refused subtree and the link, so it can never be
-        // empty at boot: queueing it would be a silent no-op.
+        assert_eq!(deleter.order(), vec!["a-first.txt", "linked", "z-last.txt"]);
+        // The root still holds the refused subtree, so it can never be empty
+        // at boot: queueing it would be a silent no-op.
         assert!(!report.scheduled.iter().any(|path| path.ends_with("Demo")));
     }
 
