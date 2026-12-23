@@ -165,7 +165,13 @@ pub fn show(
 
         let table_rect = ui.max_rect();
         let available = ui.available_width();
-        let columns = visible_columns(available, column_visibility, inspector_open);
+        let source_min =
+            if model.filters.show_windows_features || model.filters.show_windows_updates {
+                WINDOWS_SOURCE_MIN
+            } else {
+                SOURCE_MIN
+            };
+        let columns = visible_columns(available, column_visibility, inspector_open, source_min);
         let widths = column_widths(available);
         let ctx = ui.ctx().clone();
         let width_state_id = egui::Id::new(("apps-table-column-widths", columns.mask()));
@@ -200,7 +206,7 @@ pub fn show(
             mins.push(INSTALL_DATE_MIN);
         }
         if columns.source {
-            mins.push(SOURCE_MIN);
+            mins.push(source_min);
         }
         if columns.certificate {
             mins.push(CERTIFICATE_MIN);
@@ -299,8 +305,8 @@ pub fn show(
         }
         if columns.source {
             builder = builder.column(
-                Column::initial(widths.source)
-                    .at_least(SOURCE_MIN)
+                Column::initial(widths.source.max(source_min))
+                    .at_least(source_min)
                     .at_most(caps[column_index])
                     .clip(true),
             );
@@ -534,14 +540,22 @@ mod tests {
         theme_setting: crate::state::settings::ThemeSetting,
         model: &AppListModel,
     ) -> Vec<egui::epaint::ClippedShape> {
-        use crate::test_support::paint;
+        paint_apps_table_at_scale(theme_setting, model, 1.0)
+    }
+
+    fn paint_apps_table_at_scale(
+        theme_setting: crate::state::settings::ThemeSetting,
+        model: &AppListModel,
+        scale: f32,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        use crate::test_support::paint_at_scale;
         use crate::worker::icons::{IconCache, IconRequest};
         use std::sync::mpsc;
 
         let mut icons = IconCache::default();
         let (requests, _service) = mpsc::channel::<IconRequest>();
         let mut actions = Vec::new();
-        paint(960.0, 600.0, theme_setting, |ui| {
+        paint_at_scale(960.0, 600.0, theme_setting, scale, |ui| {
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(12, 10))
                 .show(ui, |ui| {
@@ -1014,20 +1028,7 @@ mod tests {
         use crate::state::settings::ThemeSetting;
         use crate::test_support::THEMES;
 
-        let sources = [
-            AppSource::Registry,
-            AppSource::Msi,
-            AppSource::AppX,
-            AppSource::Winget,
-            AppSource::Scoop,
-            AppSource::Chocolatey,
-            AppSource::Steam,
-            AppSource::Epic,
-            AppSource::Gog,
-            AppSource::Ea,
-            AppSource::Ubisoft,
-            AppSource::Orphaned,
-        ];
+        let sources = crate::state::filters::SOURCE_FILTERS.map(|(source, _)| source);
         for theme_setting in THEMES {
             let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
             let apps = sources
@@ -1042,61 +1043,64 @@ mod tests {
                 })
                 .collect();
             let mut model = AppListModel::default();
+            model.filters.show_windows_features = true;
+            model.filters.show_windows_updates = true;
             model.set_apps(apps);
-            let shapes = paint_apps_table(theme_setting, &model);
-            for source in sources {
-                let label = source_label(source);
-                let expected = tokens.source_pill(source);
-                let (text_rect, text_clip, color, rows) = shapes
-                    .iter()
-                    .find_map(|clipped| match &clipped.shape {
-                        egui::Shape::Text(text) if text.galley.text() == label => Some((
-                            text_rect(text),
-                            clipped.clip_rect,
-                            text_run_color(text),
-                            text.galley.rows.len(),
-                        )),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| {
-                        panic!("{theme_setting:?}: {source:?} Source pill text missing")
-                    });
-                assert_eq!(
-                    rows, 1,
-                    "{theme_setting:?}: {source:?} Source label wrapped"
-                );
-                assert_eq!(
-                    color, expected.text,
-                    "{theme_setting:?}: {source:?} Source pill text colour mismatch"
-                );
-                let (pill, pill_clip) = shapes
-                    .iter()
-                    .find_map(|clipped| match &clipped.shape {
-                        egui::Shape::Rect(rect)
-                            if rect.fill == expected.fill
-                                && rect.stroke.width == 0.0
-                                && rect.corner_radius.nw == 9
-                                && (rect.rect.height() - 20.0).abs() < 0.01
-                                && rect.rect.contains(text_rect.center()) =>
-                        {
-                            Some((rect.rect, clipped.clip_rect))
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| {
-                        panic!("{theme_setting:?}: {source:?} Source pill fill missing")
-                    });
-                assert!(
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                let shapes = paint_apps_table_at_scale(theme_setting, &model, scale);
+                for source in sources {
+                    let label = source_label(source);
+                    let expected = tokens.source_pill(source);
+                    let (text_rect, text_clip, color, rows) = shapes
+                        .iter()
+                        .find_map(|clipped| match &clipped.shape {
+                            egui::Shape::Text(text) if text.galley.text() == label => Some((
+                                text_rect(text),
+                                clipped.clip_rect,
+                                text_run_color(text),
+                                text.galley.rows.len(),
+                            )),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("{theme_setting:?}: {source:?} Source pill text missing")
+                        });
+                    assert_eq!(
+                        rows, 1,
+                        "{theme_setting:?}: {source:?} Source label wrapped"
+                    );
+                    assert_eq!(
+                        color, expected.text,
+                        "{theme_setting:?}: {source:?} Source pill text colour mismatch"
+                    );
+                    let (pill, pill_clip) = shapes
+                        .iter()
+                        .find_map(|clipped| match &clipped.shape {
+                            egui::Shape::Rect(rect)
+                                if rect.fill == expected.fill
+                                    && rect.stroke.width == 0.0
+                                    && rect.corner_radius.nw == 9
+                                    && (rect.rect.height() - 20.0).abs() < 0.01
+                                    && rect.rect.contains(text_rect.center()) =>
+                            {
+                                Some((rect.rect, clipped.clip_rect))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("{theme_setting:?}: {source:?} Source pill fill missing")
+                        });
+                    assert!(
                     text_rect.left() >= pill.left() + 7.5
                         && pill.right() - text_rect.right() >= 7.5,
                     "{theme_setting:?}: {source:?} pill text lacks padding: {text_rect:?} in {pill:?}"
                 );
-                assert!(
-                    pill.width() <= SOURCE_MIN,
-                    "{theme_setting:?}: {source:?} pill is {:.2}px wide, wider than SOURCE_MIN {SOURCE_MIN}",
+                    assert!(
+                    pill.width() <= WINDOWS_SOURCE_MIN,
+                    "{theme_setting:?}: {source:?} pill is {:.2}px wide, wider than WINDOWS_SOURCE_MIN {WINDOWS_SOURCE_MIN}",
                     pill.width()
                 );
-                assert!(
+                    assert!(
                     pill.left() >= pill_clip.left() - 0.5
                         && pill.right() <= pill_clip.right() + 0.5
                         && pill.top() >= pill_clip.top() - 0.5
@@ -1105,17 +1109,18 @@ mod tests {
                         && text_rect.right() <= text_clip.right() + 0.5,
                     "{theme_setting:?}: {source:?} Source pill clipped: pill {pill:?} in {pill_clip:?}, text {text_rect:?} in {text_clip:?}"
                 );
-                assert!(
-                    shapes.iter().any(|clipped| match &clipped.shape {
-                        egui::Shape::Rect(rect) => {
-                            rect.rect == pill
-                                && rect.stroke.width == 1.0
-                                && rect.stroke.color == expected.border
-                        }
-                        _ => false,
-                    }),
-                    "{theme_setting:?}: {source:?} Source pill needs its toned hairline"
-                );
+                    assert!(
+                        shapes.iter().any(|clipped| match &clipped.shape {
+                            egui::Shape::Rect(rect) => {
+                                rect.rect == pill
+                                    && rect.stroke.width == 1.0
+                                    && rect.stroke.color == expected.border
+                            }
+                            _ => false,
+                        }),
+                        "{theme_setting:?}: {source:?} Source pill needs its toned hairline"
+                    );
+                }
             }
         }
     }
@@ -1246,9 +1251,10 @@ mod tests {
 
     #[test]
     fn visible_columns_is_strictly_nested() {
-        let mut previous = visible_columns(400.0, ColumnVisibility::default(), false);
+        let mut previous = visible_columns(400.0, ColumnVisibility::default(), false, SOURCE_MIN);
         for width in 401..=1600 {
-            let current = visible_columns(width as f32, ColumnVisibility::default(), false);
+            let current =
+                visible_columns(width as f32, ColumnVisibility::default(), false, SOURCE_MIN);
             assert!(
                 current.contains(previous),
                 "width {width} lost a column that was visible at {}",
@@ -1257,33 +1263,36 @@ mod tests {
             previous = current;
         }
         assert_eq!(
-            visible_columns(1600.0, ColumnVisibility::default(), false),
+            visible_columns(1600.0, ColumnVisibility::default(), false, SOURCE_MIN),
             TableColumns::all()
         );
     }
 
     #[test]
     fn minimum_widths_never_exceed_the_table() {
-        for width in 400..=1600 {
-            let columns = visible_columns(width as f32, ColumnVisibility::default(), false);
-            assert!(
-                columns.min_width() <= width as f32 + 0.01,
-                "width {width}: set needs {:.1}",
-                columns.min_width()
-            );
+        for source_min in [SOURCE_MIN, WINDOWS_SOURCE_MIN] {
+            for width in 400..=1600 {
+                let columns =
+                    visible_columns(width as f32, ColumnVisibility::default(), false, source_min);
+                assert!(
+                    columns.min_width(source_min) <= width as f32 + 0.01,
+                    "width {width}: set needs {:.1}",
+                    columns.min_width(source_min)
+                );
+            }
         }
     }
 
     #[test]
     fn narrow_widths_keep_install_date_and_mandatory_columns() {
         for width in [800.0, 850.0, 900.0, 950.0] {
-            let columns = visible_columns(width, ColumnVisibility::default(), false);
+            let columns = visible_columns(width, ColumnVisibility::default(), false, SOURCE_MIN);
             assert!(columns.install_date, "Install date hidden at {width}");
-            assert!(width >= columns.min_width());
+            assert!(width >= columns.min_width(SOURCE_MIN));
         }
         // Drop order: Version -> Quiet -> Source -> Install date -> Publisher
         // -> Certificate -> Boot. At 850 only Version goes; at 800 Quiet joins it.
-        let at_850 = visible_columns(850.0, ColumnVisibility::default(), false);
+        let at_850 = visible_columns(850.0, ColumnVisibility::default(), false, SOURCE_MIN);
         assert!(!at_850.version);
         assert!(
             at_850.quiet
@@ -1293,7 +1302,7 @@ mod tests {
                 && at_850.certificate
                 && at_850.boot
         );
-        let at_800 = visible_columns(800.0, ColumnVisibility::default(), false);
+        let at_800 = visible_columns(800.0, ColumnVisibility::default(), false, SOURCE_MIN);
         assert!(!at_800.version && !at_800.quiet);
         assert!(at_800.source && at_800.install_date && at_800.publisher && at_800.boot);
         // User visibility is applied before auto-hide: hidden columns never
@@ -1304,11 +1313,11 @@ mod tests {
             boot: false,
             ..ColumnVisibility::default()
         };
-        let at_800_user = visible_columns(800.0, user, false);
+        let at_800_user = visible_columns(800.0, user, false, SOURCE_MIN);
         assert!(!at_800_user.boot && at_800_user.source && at_800_user.install_date);
         // An inspector-docked budget hides the lowest-priority column earlier.
-        let plain = visible_columns(1000.0, ColumnVisibility::default(), false);
-        let with_inspector = visible_columns(1000.0, ColumnVisibility::default(), true);
+        let plain = visible_columns(1000.0, ColumnVisibility::default(), false, SOURCE_MIN);
+        let with_inspector = visible_columns(1000.0, ColumnVisibility::default(), true, SOURCE_MIN);
         assert!(plain.version, "1000px plain table fits every column");
         assert!(
             !with_inspector.version && with_inspector.quiet,
@@ -1324,13 +1333,13 @@ mod tests {
             quiet: false,
             boot: true,
         };
-        let mut previous = visible_columns(380.0, only_boot, false);
+        let mut previous = visible_columns(380.0, only_boot, false, SOURCE_MIN);
         assert!(
             !previous.boot,
             "Boot auto-hides last once width is too tight"
         );
         for width in 381..=1200 {
-            let current = visible_columns(width as f32, only_boot, false);
+            let current = visible_columns(width as f32, only_boot, false, SOURCE_MIN);
             assert!(
                 current.contains(previous),
                 "nested at width {width}: boot={} previous={}",
@@ -1339,7 +1348,7 @@ mod tests {
             );
             previous = current;
         }
-        assert!(visible_columns(600.0, only_boot, false).boot);
+        assert!(visible_columns(600.0, only_boot, false, SOURCE_MIN).boot);
     }
 
     /// Paints the real table headlessly: the painted sort chevron must appear

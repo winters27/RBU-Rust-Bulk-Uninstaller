@@ -941,20 +941,7 @@ mod tests {
         use crate::state::settings::ThemeSetting;
         use crate::test_support::{paint, text_color, texts};
 
-        let sources = [
-            AppSource::Registry,
-            AppSource::Msi,
-            AppSource::AppX,
-            AppSource::Winget,
-            AppSource::Scoop,
-            AppSource::Chocolatey,
-            AppSource::Steam,
-            AppSource::Epic,
-            AppSource::Gog,
-            AppSource::Ea,
-            AppSource::Ubisoft,
-            AppSource::Orphaned,
-        ];
+        let sources = crate::state::filters::SOURCE_FILTERS.map(|(source, _)| source);
         for theme_setting in THEMES {
             let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
             for source in sources {

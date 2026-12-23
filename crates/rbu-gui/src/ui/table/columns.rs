@@ -25,6 +25,8 @@ pub(super) const INSTALL_DATE_MIN: f32 = 84.0;
 pub(super) const INSTALL_DATE_INITIAL: f32 = 88.0;
 pub(super) const SOURCE_MIN: f32 = 72.0;
 pub(super) const SOURCE_MAX: f32 = 92.0;
+/// Full Windows feature and update labels including both pill insets.
+pub(super) const WINDOWS_SOURCE_MIN: f32 = 108.0;
 pub(super) const CERTIFICATE_MIN: f32 = 82.0;
 pub(super) const CERTIFICATE_INITIAL: f32 = 86.0;
 pub(super) const QUIET_MIN: f32 = 80.0;
@@ -66,14 +68,14 @@ impl TableColumns {
         }
     }
 
-    pub(super) fn min_width(self) -> f32 {
+    pub(super) fn min_width(self, source_min: f32) -> f32 {
         let mut sum = CHECKBOX_WIDTH + ICON_WIDTH + NAME_MIN + SIZE_MIN;
         let mut count = 4;
         for (visible, width) in [
             (self.publisher, PUBLISHER_MIN),
             (self.version, VERSION_MIN),
             (self.install_date, INSTALL_DATE_MIN),
-            (self.source, SOURCE_MIN),
+            (self.source, source_min),
             (self.certificate, CERTIFICATE_MIN),
             (self.quiet, QUIET_MIN),
             (self.boot, BOOT_WIDTH),
@@ -110,6 +112,7 @@ pub(super) fn visible_columns(
     table_width: f32,
     user: ColumnVisibility,
     inspector_open: bool,
+    source_min: f32,
 ) -> TableColumns {
     let mut columns = TableColumns {
         publisher: user.publisher,
@@ -125,7 +128,7 @@ pub(super) fn visible_columns(
     } else {
         table_width
     };
-    if budget >= columns.min_width() {
+    if budget >= columns.min_width(source_min) {
         return columns;
     }
     for next in [
@@ -138,7 +141,7 @@ pub(super) fn visible_columns(
         |c: &mut TableColumns| c.boot = false,
     ] {
         next(&mut columns);
-        if budget >= columns.min_width() {
+        if budget >= columns.min_width(source_min) {
             break;
         }
     }
