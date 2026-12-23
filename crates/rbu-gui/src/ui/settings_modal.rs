@@ -1,5 +1,5 @@
 //! Dedicated Settings modal (Phase 1): the four persisted uninstall defaults
-//! moved out of the Tools popup, plus the opt-in classic BCU row tint.
+//! moved out of the Tools popup, plus the classic BCU row tint.
 
 use std::path::PathBuf;
 

@@ -568,6 +568,7 @@ impl RbuApp {
                     self.treemap_hide_games,
                     animated_height,
                     &mut self.hover_sync,
+                    Some((&mut self.icons, &self.icon_service.requests)),
                 );
             });
         });
