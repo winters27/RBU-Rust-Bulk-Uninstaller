@@ -30,6 +30,7 @@ pub mod restore;
 pub mod shortcut;
 pub mod signature;
 pub mod startup;
+pub mod storage;
 pub mod update;
 
 mod winrt;
@@ -286,3 +287,9 @@ pub use update::{
     launch_installer, launch_installer_checked, spawn_portable_update, InstallerLaunch,
     StagingGuard, UpdateLaunchError,
 };
+
+pub fn double_click_interval() -> std::time::Duration {
+    // SAFETY: GetDoubleClickTime only reads the current Windows mouse setting.
+    let ms = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+    std::time::Duration::from_millis(u64::from(ms))
+}

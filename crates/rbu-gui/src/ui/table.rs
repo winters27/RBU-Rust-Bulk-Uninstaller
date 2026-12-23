@@ -1774,7 +1774,7 @@ mod tests {
                 egui::Shape::Text(text) => {
                     if text.galley.text() == "Size" {
                         size_header = Some(egui::Rect::from_min_size(text.pos, text.galley.size()));
-                    } else if text.galley.text() == format_size(Some(132_276_000)) {
+                    } else if text.galley.text() == format!("~{}", format_size(Some(132_276_000))) {
                         size_text = Some(egui::Rect::from_min_size(text.pos, text.galley.size()));
                         size_cell = Some(shape.clip_rect);
                     }
@@ -2006,6 +2006,8 @@ mod tests {
             "Alpha",
             "Beta",
             "Gamma",
+            "~1.0 KB",
+            "~2.0 KB",
         ] {
             assert!(
                 painted.iter().any(|(text, _)| text == expected),

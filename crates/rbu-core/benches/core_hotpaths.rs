@@ -379,6 +379,7 @@ impl FileSystem for BenchFs {
                 entries
                     .iter()
                     .map(|entry| DirEntryMeta {
+                        modified: None,
                         path: entry.path.clone(),
                         is_dir: entry.is_dir,
                         is_file: entry.is_file,

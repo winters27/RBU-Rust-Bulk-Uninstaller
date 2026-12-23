@@ -546,9 +546,19 @@ fn body(
         }
     });
 
+    if let Some(usage) = app.disk_usage {
+        storage_section(ui, usage, app.estimated_size_bytes);
+    }
     section(ui, "Package");
     field(ui, "Version", app.version.as_deref().unwrap_or("—"), true);
-    field(ui, "Size", &format_size(app.estimated_size_bytes), true);
+    if app.disk_usage.is_none() {
+        field(
+            ui,
+            "Size estimate",
+            &format_size(app.estimated_size_bytes),
+            true,
+        );
+    }
     field(ui, "Installed", &format_date(app.install_date), true);
     if app.install_date_estimated {
         ui.weak("Installation date estimated from Windows metadata.");
@@ -870,6 +880,62 @@ pub(crate) fn row_button(ui: &mut Ui, enabled: bool, button: egui::Button<'stati
     let response = ui.add_enabled(enabled, button);
     super::focus_ring(ui, &response, 6);
     response
+}
+
+fn storage_section(ui: &mut Ui, usage: rbu_core::model::DiskUsage, estimate: Option<u64>) {
+    let tokens = *theme::tokens(ui);
+    section(ui, "Disk usage");
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Private space").strong());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(format_size(Some(usage.private())))
+                    .strong()
+                    .color(tokens.accent_text),
+            );
+        });
+    });
+    if usage.partial {
+        ui.label(
+            RichText::new(
+                "Partial measurement. Some files were unavailable or the scan limit was reached.",
+            )
+            .size(11.5)
+            .color(tokens.warning),
+        );
+    }
+    for (label, bytes) in [
+        ("Program / other", usage.program),
+        ("Likely cache", usage.cache),
+        ("Likely app data", usage.data),
+    ] {
+        if bytes == 0 && label == "Likely app data" {
+            field(ui, label, "None identified", false);
+        } else {
+            field(ui, label, &format_size(Some(bytes)), true);
+        }
+    }
+    ui.separator();
+    field(ui, "Shared", &format_size(Some(usage.shared)), true);
+    field(
+        ui,
+        "Total on disk",
+        &format_size(Some(usage.private().saturating_add(usage.shared))),
+        true,
+    );
+    field(ui, "File sizes", &format_size(Some(usage.logical)), true);
+    if let Some(bytes) = estimate {
+        field(ui, "Reported size", &format_size(Some(bytes)), true);
+    }
+    ui.label(
+        RichText::new(format!(
+            "{} unique files. Private space excludes known shared files. Cache and data labels use folder names. Uninstalling may leave files behind.",
+            usage.files
+        ))
+        .size(11.5)
+        .color(tokens.text_muted),
+    );
+    ui.add_space(6.0);
 }
 
 pub(crate) fn section(ui: &mut Ui, title: &str) {

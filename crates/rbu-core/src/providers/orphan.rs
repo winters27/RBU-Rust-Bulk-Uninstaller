@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use crate::error::ProviderError;
 use crate::model::{AppEntry, AppSource, InstallerType};
 use crate::paths::SystemPaths;
-use crate::ports::FileSystem;
+use crate::ports::{FileSystem, RegistryHive, RegistryKey, RegistryReader, RegistryView};
 use crate::util::{
     exe_path_from_command, normalize_name_key, normalize_path_key, path_is_within, stable_id,
 };
@@ -46,12 +46,49 @@ const GENERIC_DIRECTORIES: &[&str] = &[
 /// Deterministic cap on directory entries inspected per custom portable root.
 const MAX_CUSTOM_ROOT_ENTRIES: usize = 2000;
 
+pub(crate) fn service_folders(
+    fs: &dyn FileSystem,
+    registry: Option<&dyn RegistryReader>,
+    roots: &[String],
+) -> Result<HashSet<String>, crate::ports::RegistryError> {
+    let Some(registry) = registry else {
+        return Ok(HashSet::new());
+    };
+    let services = RegistryKey::new(
+        RegistryHive::Hklm,
+        RegistryView::Native64,
+        r"SYSTEM\CurrentControlSet\Services",
+    );
+    Ok(registry
+        .subkeys(&services)?
+        .into_iter()
+        .filter_map(|name| {
+            let command = registry.string_value(&services.child(&name), "ImagePath")?;
+            let exe = exe_path_from_command(&command).or_else(|| {
+                let path = crate::util::expand_env_vars(command.trim());
+                path.to_ascii_lowercase()
+                    .ends_with(".sys")
+                    .then(|| PathBuf::from(path))
+            })?;
+            let path = exe.to_str()?;
+            let exe = Path::new(path.strip_prefix(r"\??\").unwrap_or(path));
+            let directory = normalize_path_key(exe.parent()?);
+            roots.iter().find_map(|root| {
+                let tail = directory.strip_prefix(root)?.strip_prefix('\\')?;
+                let child = tail.split('\\').next().filter(|part| !part.is_empty())?;
+                (fs.may_exist(exe) && !fs.is_dir(exe)).then(|| format!("{root}\\{child}"))
+            })
+        })
+        .collect())
+}
+
 /// Finds install directories that no provider claimed as installed software.
 pub struct OrphanScanner {
     fs: Arc<dyn FileSystem>,
     roots: Vec<PathBuf>,
     /// Extra user-configured portable application folders (already validated).
     custom_roots: Vec<PathBuf>,
+    services: Option<Arc<dyn RegistryReader>>,
 }
 
 impl OrphanScanner {
@@ -71,6 +108,7 @@ impl OrphanScanner {
             fs,
             roots: default_roots,
             custom_roots: Vec::new(),
+            services: None,
         }
     }
 
@@ -79,6 +117,7 @@ impl OrphanScanner {
             fs,
             roots,
             custom_roots: Vec::new(),
+            services: None,
         }
     }
 
@@ -127,6 +166,11 @@ impl OrphanScanner {
         validated
     }
 
+    pub fn with_services(mut self, registry: Arc<dyn RegistryReader>) -> Self {
+        self.services = Some(registry);
+        self
+    }
+
     /// Scan after the provider pass so claimed install locations can be excluded.
     pub fn discover(&self, known: &[AppEntry]) -> Result<Vec<AppEntry>, ProviderError> {
         let normalized_roots: Vec<String> = self
@@ -148,6 +192,14 @@ impl OrphanScanner {
             self.claim_command_parent(&mut claimed, &normalized_roots, app.display_icon.as_deref());
         }
 
+        claimed.extend(
+            service_folders(
+                self.fs.as_ref(),
+                self.services.as_deref(),
+                &normalized_roots,
+            )
+            .map_err(|error| ProviderError::new("services", error))?,
+        );
         let known_names = KnownNameIndex::new(known);
         let claimed_set: HashSet<String> = claimed.into_iter().collect();
         let mut claimed_sorted: Vec<String> = claimed_set.iter().cloned().collect();
@@ -441,6 +493,36 @@ mod tests {
 
     fn scanner(root: &Path) -> OrphanScanner {
         OrphanScanner::with_roots(Arc::new(RealFileSystem), vec![root.join("Program Files")])
+    }
+
+    #[test]
+    fn registered_service_folder_is_not_an_orphan_but_its_neighbor_is() {
+        use crate::test_support::{string_value, MockRegistry};
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("Program Files");
+        touch_exe(&root, r"Example Privileged\bin\helper.exe");
+        touch_exe(&root, r"Example Privileged Old\app.exe");
+        let key = RegistryKey::new(
+            RegistryHive::Hklm,
+            RegistryView::Native64,
+            r"SYSTEM\CurrentControlSet\Services\Example",
+        );
+        let command = format!(
+            r#""{}\Example Privileged\bin\helper.exe" --service"#,
+            root.display()
+        );
+        let missing = format!(r"{}\Example Privileged Old\gone.exe", root.display());
+        let mut stale = key.clone();
+        stale.path.push_str("Old");
+        let registry = MockRegistry::new()
+            .with_key(key, vec![string_value("ImagePath", &command)])
+            .with_key(stale, vec![string_value("ImagePath", &missing)]);
+        let apps = scanner(temp.path())
+            .with_services(Arc::new(registry))
+            .discover(&[])
+            .unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].display_name, "Example Privileged Old");
     }
 
     #[test]

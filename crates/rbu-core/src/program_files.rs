@@ -68,6 +68,7 @@ pub struct ProgramFilesScanner {
     paths: SystemPaths,
     roots: Vec<PathBuf>,
     normalized_roots: Vec<String>,
+    services: Option<Arc<dyn crate::ports::RegistryReader>>,
 }
 
 impl ProgramFilesScanner {
@@ -95,7 +96,13 @@ impl ProgramFilesScanner {
             paths: paths.clone(),
             roots: unique_roots,
             normalized_roots,
+            services: None,
         }
+    }
+
+    pub fn with_services(mut self, registry: Arc<dyn crate::ports::RegistryReader>) -> Self {
+        self.services = Some(registry);
+        self
     }
 
     pub fn scan(&self, remaining: &[AppEntry]) -> ProgramFilesReport {
@@ -105,7 +112,17 @@ impl ProgramFilesScanner {
             SafetyEngine::new(self.fs.as_ref(), &self.paths, remaining)
         };
         let mut report = ProgramFilesReport::default();
-        let mut seen = HashSet::new();
+        let Ok(mut seen) = crate::providers::orphan::service_folders(
+            self.fs.as_ref(),
+            self.services.as_deref(),
+            &self.normalized_roots,
+        ) else {
+            report.failures.push(ProgramFilesFailure {
+                label: "Services".into(),
+                message: "Cannot verify registered services. Folder scan skipped.".into(),
+            });
+            return report;
+        };
         let mut dir_entries: Vec<DirEntryMeta> = Vec::new();
 
         for root in &self.roots {
@@ -231,6 +248,11 @@ impl ProgramFilesScanner {
         mode: DeleteMode,
     ) -> Vec<ProgramFilesDeletion> {
         let engine = SafetyEngine::new(self.fs.as_ref(), &self.paths, remaining);
+        let services = crate::providers::orphan::service_folders(
+            self.fs.as_ref(),
+            self.services.as_deref(),
+            &self.normalized_roots,
+        );
         targets
             .iter()
             .map(|path| {
@@ -245,6 +267,18 @@ impl ProgramFilesScanner {
                 }
                 if self.fs.is_reparse_point(path) {
                     return ProgramFilesDeletion::failed(path.clone(), "folder is a reparse point");
+                }
+                let Ok(services) = &services else {
+                    return ProgramFilesDeletion::failed(
+                        path.clone(),
+                        "cannot verify registered services",
+                    );
+                };
+                if services.contains(&normalize_path_key(path)) {
+                    return ProgramFilesDeletion::failed(
+                        path.clone(),
+                        "folder belongs to a registered service or driver",
+                    );
                 }
                 if engine.assess_unclaimed(path).hard_blocked {
                     return ProgramFilesDeletion::failed(
@@ -670,6 +704,64 @@ mod tests {
             *remover.calls.lock().unwrap(),
             [(target, DeleteMode::RecycleBin)]
         );
+    }
+
+    #[test]
+    fn delete_rechecks_newly_registered_driver_before_removing_folder() {
+        use crate::ports::{RegistryHive, RegistryKey, RegistryView};
+        use crate::test_support::{string_value, MockRegistry};
+        let (_temp, paths, root) = fixture();
+        let target = root.join("Leftover");
+        let driver = target.join("sample.sys");
+        let fs = Arc::new(
+            InMemoryFileSystem::new()
+                .with_dir(&target)
+                .with_file(&driver, vec![0]),
+        );
+        let scanner = ProgramFilesScanner::with_roots(fs, &paths, vec![root]);
+        let key = RegistryKey::new(
+            RegistryHive::Hklm,
+            RegistryView::Native64,
+            r"SYSTEM\CurrentControlSet\Services\Sample",
+        );
+        let registry = MockRegistry::new().with_key(
+            key,
+            vec![string_value(
+                "ImagePath",
+                &format!(r"\??\{}", driver.display()),
+            )],
+        );
+        let scanner = scanner.with_services(Arc::new(registry));
+        let remover = RecordingRemover::new(Ok(RemoveOutcome::Recycled));
+        let results = scanner.delete(&[target], &[], &remover, DeleteMode::RecycleBin);
+        assert!(results[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("registered service"));
+        assert!(remover.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unreadable_service_list_blocks_folder_removal() {
+        use crate::ports::{RegistryError, RegistryHive, RegistryKey, RegistryView};
+        let (_temp, paths, root) = fixture();
+        let target = root.join("Leftover");
+        let fs = Arc::new(InMemoryFileSystem::new().with_dir(&target));
+        let key = RegistryKey::new(
+            RegistryHive::Hklm,
+            RegistryView::Native64,
+            r"SYSTEM\CurrentControlSet\Services",
+        );
+        let registry = crate::test_support::MockRegistry::new()
+            .with_failure(key, RegistryError::new(5, "access denied"));
+        let scanner = ProgramFilesScanner::with_roots(fs, &paths, vec![root])
+            .with_services(Arc::new(registry));
+        assert_eq!(scanner.scan(&[]).failures.len(), 1);
+        let remover = RecordingRemover::new(Ok(RemoveOutcome::Recycled));
+        let results = scanner.delete(&[target], &[], &remover, DeleteMode::RecycleBin);
+        assert!(results[0].error.is_some());
+        assert!(remover.calls.lock().unwrap().is_empty());
     }
 
     #[test]

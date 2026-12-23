@@ -353,8 +353,8 @@ pub(super) fn table(
                     let entry = &entries[indices[row.index()]];
                     let id = entry.id.as_str();
                     let dim = !entry.enabled;
-                    let owner = crate::state::startup::owner_app_id(owners, &entry.command)
-                        .and_then(|app_id| {
+                    let owner =
+                        crate::state::startup::owner_app_id(owners, entry).and_then(|app_id| {
                             model
                                 .app(app_id)
                                 .map(|app| (app_id, app.display_name.as_str()))
@@ -400,6 +400,21 @@ pub(super) fn table(
                         } else {
                             theme::semibold(&entry.name, 12.5)
                         };
+                        if let Some(path) = &entry.missing_target {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new("Target missing")
+                                        .size(11.0)
+                                        .color(tokens.warning),
+                                )
+                                .on_hover_text(path.display().to_string());
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.add(egui::Label::new(text).truncate())
+                                        .on_hover_text(&entry.name);
+                                });
+                            });
+                            return;
+                        }
                         ui.add(egui::Label::new(text).truncate()).on_hover_ui(|ui| {
                             ui.set_max_width(ui.spacing().tooltip_width);
                             ui.add(egui::Label::new(name_tooltip(
@@ -431,7 +446,7 @@ pub(super) fn table(
                             }
                             None => {
                                 ui.label(RichText::new("—").size(12.0).color(tokens.text_faint))
-                                    .on_hover_text("No installed application owns this command");
+                                    .on_hover_text("No installed app could be matched");
                             }
                         });
                     }
@@ -506,7 +521,7 @@ pub(super) fn table(
                         });
                         if ui.button("Open file location").clicked() {
                             actions.push(StartupAction::OpenLocation {
-                                command: entry.command.clone(),
+                                command: entry.location_command(),
                             });
                             ui.close();
                         }
@@ -516,13 +531,30 @@ pub(super) fn table(
                                 ui.close();
                             }
                         }
+                        if let Some(app) = uninstall_owner(entry, model) {
+                            if ui
+                                .add_enabled(
+                                    !busy,
+                                    egui::Button::new(format!("Uninstall {}…", app.display_name)),
+                                )
+                                .on_hover_text(format!("Review uninstalling {}", app.display_name))
+                                .clicked()
+                            {
+                                actions.push(StartupAction::UninstallApp {
+                                    app_id: app.id.clone(),
+                                });
+                                ui.close();
+                            }
+                        }
                         if ui.button("Reload list").clicked() {
                             outcome.refresh = true;
                             ui.close();
                         }
                         ui.separator();
-                        let delete =
-                            ui.add_enabled(!busy && editable, egui::Button::new("Delete entry…"));
+                        let delete = ui.add_enabled(
+                            !busy && editable,
+                            egui::Button::new("Remove startup entry…"),
+                        );
                         let delete = match block {
                             Some(reason) => delete.on_disabled_hover_text(reason),
                             None => delete,

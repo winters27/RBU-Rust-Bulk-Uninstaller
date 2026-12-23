@@ -83,6 +83,8 @@ rbu uninstall "winget:Git.Git" --dry-run
 
 # Quiet uninstall with restore point and leftover cleanup
 rbu uninstall "winget:Git.Git" --quiet --restore-point --remove-junk good
+# Review the dry run before including settings and personal files.
+rbu uninstall "winget:Git.Git" --dry-run --remove-junk good --include-app-data
 
 # Run a reusable .rbul preset (preview first)
 rbu uninstall --preset .\cleanup.rbul --dry-run --json
@@ -98,6 +100,26 @@ rbu update --check
 ```
 
 **Exit codes:** `0` success · `1` failure/aborted · `2` usage error · `3` partial success · `4` reboot required.
+
+### Reviewing leftovers and restoring startup entries
+
+Use the leftover finder to search by application name after the app is gone.
+Clear a checkbox to keep a specific file. RBU skips folders it cannot fully
+list. Use **Open folder** to inspect them in Explorer. On the command line,
+`--remove-junk` keeps application data unless you add `--include-app-data`.
+The confidence threshold and shared path checks still apply.
+
+Before removing a startup entry, RBU saves a copy under
+`%LOCALAPPDATA%\rbu\startup-backups`. Removal stops if the copy fails.
+Keep these files private. They can contain command arguments. Each backup
+has an `entry.txt` with the original location and enabled state.
+
+- For Run or RunOnce, inspect `entry.reg` and use the import command in
+  its comment to restore the original registry view.
+- For a scheduled task, import `task.xml` in the original Task Scheduler
+  folder. You may need to recreate the folder or supply account credentials.
+- For a Startup file, copy `item.bin` back to the exact path in `entry.txt`,
+  including the disabled suffix if present.
 
 ## Building from Source
 

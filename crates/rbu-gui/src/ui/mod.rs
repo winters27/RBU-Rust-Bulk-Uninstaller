@@ -311,7 +311,7 @@ pub fn app_icon(
 }
 
 /// Startup entry icon: the entry's own executable, else the linked app's icon,
-/// else the 20px monogram tile.
+/// else a file or command symbol when the target has no artwork.
 pub fn startup_icon(
     ui: &mut Ui,
     entry: &StartupEntry,
@@ -326,7 +326,7 @@ pub fn startup_icon(
     } else if let Some(texture) = owner.and_then(|app| icons.texture(&app.id)) {
         ui.add(egui::Image::new(texture).fit_to_exact_size(Vec2::splat(size)));
     } else {
-        initial_tile(ui, &entry.name, size, dim).on_hover_text(&entry.name);
+        startup_fallback(ui, entry, size, dim);
     }
     // Request both sources: a command whose own executable yields no icon still
     // picks up the owning app's icon once that texture arrives.
@@ -340,7 +340,40 @@ pub fn startup_icon(
     }
 }
 
-/// Deterministic monogram tile shared by both icon columns.
+fn startup_fallback(ui: &mut Ui, entry: &StartupEntry, size: f32, dim: bool) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let tokens = theme::tokens(ui);
+    let missing = entry.missing_target.is_some();
+    let (fill, ink) = if dim {
+        (tokens.sunken, tokens.text_muted)
+    } else if missing {
+        (tokens.warning_soft, tokens.warning)
+    } else {
+        theme::icon_tint(ui.visuals().dark_mode, &entry.name)
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, 6.0, fill);
+    let pt = |x: f32, y: f32| rect.min + Vec2::new(x, y) * (size / 20.);
+    let stroke = Stroke::new((size / 15.).max(1.), ink);
+    if missing {
+        p.rect_stroke(
+            Rect::from_min_max(pt(5., 4.), pt(15., 16.)),
+            2.,
+            stroke,
+            StrokeKind::Middle,
+        );
+        p.line_segment([pt(8., 8.), pt(12., 12.)], stroke);
+        p.line_segment([pt(8., 12.), pt(12., 8.)], stroke);
+        response.on_hover_text("Target missing");
+    } else {
+        p.line_segment([pt(5., 6.), pt(9., 10.)], stroke);
+        p.line_segment([pt(9., 10.), pt(5., 14.)], stroke);
+        p.line_segment([pt(10., 14.), pt(15., 14.)], stroke);
+        response.on_hover_text("Startup command");
+    }
+}
+
+/// Deterministic monogram tile for applications without artwork.
 fn initial_tile(ui: &mut Ui, name: &str, size: f32, dim: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let tokens = theme::tokens(ui);
@@ -638,9 +671,20 @@ pub fn fluent_checkbox(
     indeterminate: bool,
     access_label: &str,
 ) -> Response {
+    let (_, response) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+    paint_checkbox(ui, response, checked, indeterminate, access_label)
+}
+
+fn paint_checkbox(
+    ui: &Ui,
+    response: Response,
+    checked: bool,
+    indeterminate: bool,
+    access_label: &str,
+) -> Response {
+    let rect = response.rect;
     let tokens = *theme::tokens(ui);
     let enabled = ui.is_enabled();
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
     let hovered = enabled && response.hovered();
     let active = enabled && response.is_pointer_button_down_on();
     let radius = CornerRadius::same(4);

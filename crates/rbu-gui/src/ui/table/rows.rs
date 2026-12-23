@@ -272,7 +272,7 @@ pub(super) fn row(
         // Right-aligned numeric cell painted exactly, with the same
         // gutter as its header; an RTL label would overshoot the cell
         // clip.
-        let (color, font, text, tip) = match view.app.estimated_size_bytes {
+        let (color, font, text, tip) = match view.app.footprint_bytes() {
             Some(_) => (
                 view.tokens.text,
                 FontId::monospace(11.5),
@@ -297,7 +297,32 @@ pub(super) fn row(
             galley,
             color,
         );
-        response.on_hover_text(tip);
+        if let Some(usage) = view.app.disk_usage {
+            response.on_hover_ui(|ui| {
+                use crate::state::view_model::format_size;
+                ui.strong(if usage.partial {
+                    "Partial measurement"
+                } else {
+                    "Private space on disk"
+                });
+                if usage.partial
+                    && view.app.estimated_size_bytes.is_some_and(|v| v > usage.private())
+                {
+                    ui.label("The reported estimate is larger than the partial measurement, so it remains in the table.");
+                }
+                for (label, bytes) in [
+                    ("Program and other files", usage.program),
+                    ("Likely cache", usage.cache),
+                    ("Likely app data", usage.data),
+                    ("Shared, excluded", usage.shared),
+                ] {
+                    ui.label(format!("{label}   {}", format_size(Some(bytes))));
+                }
+                ui.label("Uninstalling may leave data behind. See app details for the full breakdown.");
+            });
+        } else {
+            response.on_hover_text(tip);
+        }
     });
     if view.columns.install_date {
         row.col(|ui| {

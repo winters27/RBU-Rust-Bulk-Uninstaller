@@ -131,7 +131,7 @@ pub fn show(
                         );
                         ui.add_space(2.0);
                         ui.label(
-                            RichText::new(format!("{} reclaimable", format_size(Some(total))))
+                            RichText::new(format!("{} on disk", format_size(Some(total))))
                                 .size(11.0)
                                 .color(tokens.text_muted),
                         );
@@ -306,8 +306,12 @@ fn selected_row(
         // same right edge regardless of the name column's content width.
         let (size_rect, size_response) =
             row_ui.allocate_exact_size(Vec2::new(SIZE_COLUMN_WIDTH, 20.0), Sense::hover());
-        let size_text = format_size(app.estimated_size_bytes);
-        let size_tooltip = format!("{size_text} estimated size");
+        let size_text = format_size(app.footprint_bytes());
+        let size_tooltip = if app.disk_usage.is_some() {
+            format!("{size_text} private disk use including matched data")
+        } else {
+            format!("{size_text} estimated size")
+        };
         let size_galley =
             row_ui
                 .painter()
@@ -583,7 +587,7 @@ mod tests {
             let text = labels(&shapes);
             for required in [
                 "Selected apps (2)",
-                "4.0 KB reclaimable",
+                "4.0 KB on disk",
                 "Clear all",
                 "Alpha",
                 "Filtered",

@@ -117,7 +117,7 @@ impl TreemapCache {
         let mut summary = TreemapSummary::default();
         for index in &model.filtered_indices {
             let app = &model.apps[*index];
-            let Some(bytes) = app.estimated_size_bytes.filter(|bytes| *bytes > 0) else {
+            let Some(bytes) = app.footprint_bytes().filter(|bytes| *bytes > 0) else {
                 continue;
             };
             if hide_games && is_game(app) {
@@ -225,7 +225,7 @@ fn build(
             if hide_games && is_game(app) {
                 return None;
             }
-            let bytes = app.estimated_size_bytes.filter(|bytes| *bytes > 0)?;
+            let bytes = app.footprint_bytes().filter(|bytes| *bytes > 0)?;
             Some(Sized { app, bytes })
         })
         .collect();
@@ -1605,7 +1605,13 @@ mod tests {
                 .len(),
             1
         );
-        assert!(model.apply_estimated_size("app-1", 50_000_000));
+        assert!(model.apply_storage(vec![(
+            "app-1".into(),
+            rbu_core::model::DiskUsage {
+                program: 50_000_000,
+                ..Default::default()
+            }
+        )]));
         assert_eq!(
             cache
                 .tiles(ctx, &model, size, TreemapScale::Linear, false)

@@ -134,6 +134,7 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
             level,
             args.dry_run,
             args.schedule_reboot_delete,
+            args.include_app_data,
             &discovered.apps,
             &summary,
             context,
@@ -382,6 +383,7 @@ fn run_cleanup(
     level: ConfidenceLevel,
     dry_run: bool,
     schedule_reboot_delete: bool,
+    include_app_data: bool,
     apps: &[rbu_core::AppEntry],
     summary: &QueueSummary,
     context: &Context,
@@ -403,6 +405,7 @@ fn run_cleanup(
         allow_questionable: level <= ConfidenceLevel::Questionable,
         delete_mode: DeleteMode::RecycleBin,
         schedule_reboot_delete,
+        include_app_data,
         backup_root,
         dry_run,
         ..CleanupOptions::default()
@@ -476,6 +479,14 @@ fn print_text_summary(
                 output::cell(&result.display),
                 output::cell(&result.message),
             ));
+        }
+        let kept = cleanup
+            .results
+            .iter()
+            .filter(|item| item.message == "application data requires explicit selection")
+            .count();
+        if kept > 0 {
+            println!("Kept {kept} application data folder(s). Review their contents before using --include-app-data.");
         }
         if cleanup.requires_reboot() {
             text.push_str(&format!(
@@ -597,6 +608,7 @@ mod tests {
             preset: None,
             quiet: false,
             remove_junk: None,
+            include_app_data: false,
             restore_point: false,
             kill_locking: false,
             schedule_reboot_delete: false,
@@ -616,6 +628,7 @@ mod tests {
             preset: None,
             quiet: false,
             remove_junk: None,
+            include_app_data: false,
             restore_point: false,
             kill_locking: false,
             schedule_reboot_delete: false,

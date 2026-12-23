@@ -68,6 +68,11 @@ pub struct StartupEntry {
     pub id: String,
     pub name: String,
     pub command: String,
+    /// Local scan metadata only. Preserve the original command, stable ID and CLI schema.
+    #[serde(skip)]
+    pub launch_path: Option<std::path::PathBuf>,
+    #[serde(skip)]
+    pub missing_target: Option<std::path::PathBuf>,
     pub source: StartupSource,
     pub scope: StartupScope,
     pub enabled: bool,
@@ -75,6 +80,67 @@ pub struct StartupEntry {
 }
 
 impl StartupEntry {
+    /// The registration can be recreated with different arguments, case or task principal.
+    pub fn same_registration(&self, other: &Self) -> bool {
+        self.id.eq_ignore_ascii_case(&other.id)
+            || (self.source == other.source
+                && self.location.eq_ignore_ascii_case(&other.location)
+                && (self.source == StartupSource::ScheduledTask
+                    || self.name.eq_ignore_ascii_case(&other.name)))
+    }
+
+    pub fn owner<'a>(
+        &self,
+        index: &'a crate::util::InstallOwnerIndex,
+    ) -> Option<(&'a str, &'a str)> {
+        match &self.launch_path {
+            Some(path) => index.unique_owner_of(path),
+            None => index.owner_of_command(&self.command),
+        }
+    }
+
+    /// A launcher for scripts or browser apps is not the owner of their entries.
+    pub fn is_shared_host(&self, path: &std::path::Path) -> bool {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let command = self.command.to_ascii_lowercase();
+        stem.starts_with("python")
+            || stem.starts_with("autohotkey")
+            || matches!(
+                stem.as_str(),
+                "cmd"
+                    | "powershell"
+                    | "pwsh"
+                    | "node"
+                    | "wscript"
+                    | "cscript"
+                    | "rundll32"
+                    | "mshta"
+                    | "java"
+                    | "javaw"
+                    | "dotnet"
+                    | "explorer"
+                    | "msiexec"
+                    | "bash"
+                    | "wsl"
+                    | "deno"
+                    | "ruby"
+                    | "perl"
+            )
+            || command.contains("--app-id")
+            || command.contains("--app=")
+    }
+
+    pub fn location_command(&self) -> String {
+        self.launch_path
+            .as_ref()
+            .map(|path| format!(r#""{}""#, path.display()))
+            .unwrap_or_else(|| self.command.clone())
+    }
+
     pub fn new(
         name: impl Into<String>,
         command: impl Into<String>,
@@ -91,6 +157,8 @@ impl StartupEntry {
             id,
             name,
             command,
+            launch_path: None,
+            missing_target: None,
             source,
             scope,
             enabled,

@@ -55,6 +55,7 @@ impl RbuApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.enrichment_active = false;
+                    self.pending_storage.clear();
                     if self.scanning
                         || self.startup.loading
                         || self.startup.busy
@@ -107,6 +108,7 @@ impl RbuApp {
                 GuiEvent::ScanStarted => {
                     self.scanning = true;
                     self.enrichment_active = false;
+                    self.pending_storage.clear();
                 }
                 GuiEvent::AppsLoaded(report) => {
                     let count = report.apps.len();
@@ -180,6 +182,7 @@ impl RbuApp {
                 }
                 GuiEvent::EnrichmentStarted { generation } => {
                     self.enrichment_active = true;
+                    self.pending_storage.clear();
                     self.enrichment_generation = generation;
                     ctx.request_repaint();
                 }
@@ -197,16 +200,9 @@ impl RbuApp {
                 }
                 // Diagnostic only: no toast spam, and stale generations are ignored.
                 GuiEvent::EnrichmentSignatureFailed { .. } => {}
-                GuiEvent::EnrichmentSize {
-                    app_id,
-                    generation,
-                    bytes,
-                } => {
-                    if self.enrichment_active
-                        && generation == self.enrichment_generation
-                        && self.model.apply_estimated_size(&app_id, bytes)
-                    {
-                        ctx.request_repaint();
+                GuiEvent::EnrichmentSizes { generation, sizes } => {
+                    if self.enrichment_active && generation == self.enrichment_generation {
+                        self.pending_storage.extend(sizes);
                     }
                 }
                 GuiEvent::EnrichmentFinished { generation } => {
@@ -248,6 +244,22 @@ impl RbuApp {
                     // tables still reference and drop the rest.
                     self.icons
                         .retain_live(&self.model.apps, self.startup.entries());
+                }
+                GuiEvent::StartupLinks(entries) => {
+                    self.wizard.linked_startup = entries;
+                    self.wizard.confirm_startup = None;
+                }
+                GuiEvent::StartupReview(name) => {
+                    if let Some(name) = name {
+                        self.wizard.open_startup_review(name);
+                        self.wizard.startup_error = self.startup.error.clone();
+                    }
+                    self.wizard.cleanup_pending = false;
+                    if self.command_tx.send(GuiCommand::RescanLeftovers).is_ok() {
+                        self.wizard.request_leftover_rescan();
+                    } else {
+                        self.wizard.error = Some("The leftover scanner is unavailable.".into());
+                    }
                 }
                 GuiEvent::StartupFailed(message) => {
                     self.startup.loading = false;
@@ -533,8 +545,44 @@ impl RbuApp {
                 }
             }
         }
+        self.flush_storage(ctx);
         if self.engine_ready && self.scanning {
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn flush_storage(&mut self, ctx: &egui::Context) {
+        if self.pending_storage.is_empty() {
+            return;
+        }
+        // Don't let a measurement move a row under a pending click. When
+        // size determines the order, apply the scan as a single change.
+        let changes_order = self.model.sort.key == crate::state::sort::SortKey::Size
+            || self.group_by == crate::state::table_prefs::GroupBy::Size;
+        let map_active = ctx.input(|i| {
+            i.pointer.any_down()
+                || i.pointer
+                    .hover_pos()
+                    .is_some_and(|pos| self.storage_map_rect.is_some_and(|rect| rect.contains(pos)))
+        });
+        if map_active
+            || changes_order
+                && (self.enrichment_active
+                    || ctx.input(|i| {
+                        i.pointer.any_down()
+                            || i.pointer.hover_pos().is_some_and(|pos| {
+                                self.storage_table_rect
+                                    .is_some_and(|rect| rect.contains(pos))
+                            })
+                    }))
+        {
+            return;
+        }
+        if self
+            .model
+            .apply_storage(std::mem::take(&mut self.pending_storage))
+        {
+            ctx.request_repaint();
         }
     }
 
@@ -637,6 +685,9 @@ mod tests {
             flat_rows: crate::state::grouping::FlatRowsCache::default(),
             enrichment_active: false,
             enrichment_generation: 0,
+            pending_storage: Vec::new(),
+            storage_table_rect: None,
+            storage_map_rect: None,
             treemap: Default::default(),
             scroll_to_focused: None,
             window: None,
@@ -839,6 +890,33 @@ mod tests {
     }
 
     #[test]
+    fn startup_mixed_delete_keeps_failed_name_visible_in_review() {
+        let ctx = egui::Context::default();
+        let (mut app, tx, _rx) = test_app_with_commands(&ctx);
+        tx.send(GuiEvent::StartupBatchFinished {
+            listing: StartupListing::default(),
+            action: BulkAction::Delete,
+            succeeded: 1,
+            failures: vec![StartupMutationFailure {
+                id: "bad".into(),
+                name: "Stale entry".into(),
+                message: "Still present".into(),
+            }],
+        })
+        .unwrap();
+        tx.send(GuiEvent::StartupReview(Some("Deleted entry".into())))
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(app.wizard.open);
+        assert!(app
+            .wizard
+            .startup_error
+            .as_deref()
+            .unwrap()
+            .contains("Stale entry"));
+    }
+
+    #[test]
     fn batch_with_failures_aggregates_every_failure_and_sets_startup_error() {
         let ctx = egui::Context::default();
         let (mut app, event_tx) = test_app(&ctx);
@@ -922,6 +1000,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn startup_uninstall_only_reviews_the_linked_app() {
+        let ctx = egui::Context::default();
+        let (mut app, _tx, commands) = test_app_with_commands(&ctx);
+        app.scanning = false;
+        app.model.set_apps(vec![
+            AppEntry::new("one", "First", AppSource::Registry),
+            AppEntry::new("two", "Second", AppSource::Registry),
+        ]);
+        app.model
+            .selected
+            .extend(["one".to_owned(), "two".to_owned()]);
+        app.apply_startup_actions(
+            &ctx,
+            vec![crate::ui::startup::StartupAction::UninstallApp {
+                app_id: "two".into(),
+            }],
+        );
+        assert!(app.wizard.open);
+        assert_eq!(app.wizard.step, crate::state::wizard::WizardStep::Review);
+        assert_eq!(app.wizard.apps.len(), 1);
+        assert_eq!(app.wizard.apps[0].id, "two");
+        assert_eq!(app.model.selected.len(), 2);
+        assert!(commands.try_recv().is_err());
+    }
+
     fn startup_entry(name: &str, command: &str, enabled: bool) -> StartupEntry {
         StartupEntry::new(
             name,
@@ -931,6 +1035,53 @@ mod tests {
             enabled,
             format!(r"run:user:{name}"),
         )
+    }
+
+    #[test]
+    fn size_order_changes_once_after_scan_and_pointer_leaves_table() {
+        let ctx = egui::Context::default();
+        let (mut app, _tx) = test_app(&ctx);
+        let mut a = AppEntry::new("a", "A", AppSource::Registry);
+        a.estimated_size_bytes = Some(1);
+        let mut b = AppEntry::new("b", "B", AppSource::Registry);
+        b.estimated_size_bytes = Some(2);
+        app.model.sort.key = SortKey::Size;
+        app.model.sort.ascending = true;
+        app.model.set_apps(vec![a, b]);
+        app.model.toggle_selection("a");
+        app.enrichment_active = true;
+        app.pending_storage.push((
+            "a".into(),
+            rbu_core::model::DiskUsage {
+                program: 10,
+                ..Default::default()
+            },
+        ));
+        app.flush_storage(&ctx);
+        assert_eq!(app.model.filtered_indices, vec![0, 1]);
+        app.enrichment_active = false;
+        app.storage_table_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(100., 100.),
+        ));
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(egui::pos2(10., 10.))],
+                ..Default::default()
+            },
+            |_| app.flush_storage(&ctx),
+        );
+        assert_eq!(app.model.filtered_indices, vec![0, 1]);
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(egui::pos2(120., 120.))],
+                ..Default::default()
+            },
+            |_| app.flush_storage(&ctx),
+        );
+        assert_eq!(app.model.filtered_indices, vec![1, 0]);
+        assert!(app.model.selected.contains("a"));
+        assert!(app.pending_storage.is_empty());
     }
 
     #[test]
@@ -960,10 +1111,15 @@ mod tests {
             })
             .unwrap();
         event_tx
-            .send(GuiEvent::EnrichmentSize {
-                app_id: "alpha".to_owned(),
+            .send(GuiEvent::EnrichmentSizes {
                 generation: 3,
-                bytes: 9_999,
+                sizes: vec![(
+                    "alpha".to_owned(),
+                    rbu_core::model::DiskUsage {
+                        program: 9_999,
+                        ..Default::default()
+                    },
+                )],
             })
             .unwrap();
         app.drain_events(&ctx);
@@ -971,7 +1127,7 @@ mod tests {
             app.model.app("alpha").unwrap().certificate_status,
             rbu_core::CertificateStatus::Unchecked
         );
-        assert_eq!(app.model.app("alpha").unwrap().estimated_size_bytes, None);
+        assert_eq!(app.model.app("alpha").unwrap().footprint_bytes(), None);
         assert_eq!(app.model.visible_total_bytes(), 0);
 
         // Matching-generation results apply incrementally.
@@ -983,10 +1139,15 @@ mod tests {
             })
             .unwrap();
         event_tx
-            .send(GuiEvent::EnrichmentSize {
-                app_id: "alpha".to_owned(),
+            .send(GuiEvent::EnrichmentSizes {
                 generation: 4,
-                bytes: 4_096,
+                sizes: vec![(
+                    "alpha".to_owned(),
+                    rbu_core::model::DiskUsage {
+                        program: 4_096,
+                        ..Default::default()
+                    },
+                )],
             })
             .unwrap();
         event_tx
@@ -1002,7 +1163,7 @@ mod tests {
             rbu_core::CertificateStatus::Valid
         );
         assert_eq!(
-            app.model.app("alpha").unwrap().estimated_size_bytes,
+            app.model.app("alpha").unwrap().footprint_bytes(),
             Some(4_096)
         );
         assert_eq!(app.model.visible_total_bytes(), 4_096);

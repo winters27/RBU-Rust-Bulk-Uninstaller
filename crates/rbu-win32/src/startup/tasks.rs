@@ -65,18 +65,57 @@ impl TaskStartup {
         .map_err(startup_error)
     }
 
-    pub(super) fn delete(&self, entry: &StartupEntry) -> Result<(), StartupError> {
+    pub(super) fn delete(
+        &self,
+        entry: &StartupEntry,
+        backup_root: &std::path::Path,
+    ) -> Result<(), StartupError> {
         let (folder_path, task_name) = split_task_path(&entry.location).ok_or_else(|| {
             StartupError::new(
                 0,
                 format!("invalid scheduled task path: {}", entry.location),
             )
         })?;
+        let reviewed = entry.clone();
+        let backup_root = backup_root.to_owned();
         with_sta(move || {
             let service = connect()?;
             let folder = service_get_folder(&service, &folder_path)?;
+            // Refresh the exact registration, including its Scheduler subfolder.
+            let current = folder_get_task(&folder, &task_name)?;
+            let xml = task_xml(&current)?;
+            if parse_command(&xml) != reviewed.command
+                || task_enabled(&current)? != reviewed.enabled
+            {
+                return Err(Win32Error::Message(
+                    "Task command changed. Rescan before removing it.".into(),
+                ));
+            }
+            super::backup::save(
+                &backup_root,
+                &reviewed,
+                "task.xml",
+                super::backup::utf16(&xml).as_slice(),
+            )?;
+            let refreshed = folder_get_task(&folder, &task_name)?;
+            if task_xml(&refreshed)? != xml || task_enabled(&refreshed)? != reviewed.enabled {
+                return Err(Win32Error::Message(
+                    "Task changed during backup. Rescan before removing it.".into(),
+                ));
+            }
+            drop(refreshed);
+            drop(current);
             folder_delete_task(&folder, &task_name)?;
-            Ok(())
+            let fresh = connect()?;
+            let lookup = service_get_folder(&fresh, &folder_path)
+                .and_then(|folder| folder_get_task(&folder, &task_name));
+            match lookup {
+                Err(error) if matches!(error.code(), 2 | 3) => Ok(()),
+                Err(error) => Err(error),
+                Ok(_) => Err(Win32Error::Message(
+                    "Task Scheduler still reports this task. Rescan before trying again.".into(),
+                )),
+            }
         })
         .map_err(startup_error)
     }
@@ -94,7 +133,77 @@ fn connect() -> Result<ITaskService, Win32Error> {
     Ok(service)
 }
 
+pub struct Win32TaskFolders;
+
+impl rbu_core::junk::TaskFolders for Win32TaskFolders {
+    fn is_empty(&self, name: &str) -> Result<bool, String> {
+        let name = name.to_owned();
+        with_sta(move || empty_folder(&connect()?, &name)).map_err(|e| e.to_string())
+    }
+    fn remove_empty(&self, name: &str) -> Result<(), String> {
+        let name = name.to_owned();
+        with_sta(move || {
+            let service = connect()?;
+            let root = service_get_folder(&service, r"\")?;
+            if !empty_folder(&service, &name)? {
+                return Err(Win32Error::Message(
+                    "Task folder changed. Scan again.".into(),
+                ));
+            }
+            // SAFETY: this is a single verified child of the live root in this STA.
+            unsafe { root.DeleteFolder(&BSTR::from(name.as_str()), 0) }?;
+            match service_get_folder(&connect()?, &format!(r"\{name}")) {
+                Err(e) if matches!(e.code(), 2 | 3) => Ok(()),
+                Err(e) => Err(e),
+                Ok(_) => Err(Win32Error::Message("Task folder is still present.".into())),
+            }
+        })
+        .map_err(|e| e.to_string())
+    }
+}
+
+fn empty_folder(service: &ITaskService, name: &str) -> Result<bool, Win32Error> {
+    if name.trim().is_empty()
+        || name.trim() != name
+        || name.ends_with('.')
+        || name.contains(['\\', '/', '\0'])
+        || name.eq_ignore_ascii_case("Microsoft")
+        || name.eq_ignore_ascii_case("Windows")
+    {
+        return Ok(false);
+    }
+    let path = format!(r"\{name}");
+    let folder = match service_get_folder(service, &path) {
+        Err(e) if matches!(e.code(), 2 | 3) => return Ok(false),
+        result => result?,
+    };
+    Ok(task_folder_path(&folder)?.eq_ignore_ascii_case(&path)
+        && folder_tasks(&folder)?.1 == 0
+        && folder_folders(&folder)?.1 == 0)
+}
+
+/// Capture all actions, including tasks with triggers outside the Startup tab.
+pub fn task_references() -> Option<Vec<String>> {
+    with_sta(|| {
+        let mut references = Some(Vec::new());
+        let listing = collect_with_references(&mut references)?;
+        Ok(if listing.failures.is_empty() {
+            references
+        } else {
+            None
+        })
+    })
+    .ok()
+    .flatten()
+}
+
 fn collect_tasks() -> Result<StartupListing, Win32Error> {
+    collect_with_references(&mut None)
+}
+
+fn collect_with_references(
+    references: &mut Option<Vec<String>>,
+) -> Result<StartupListing, Win32Error> {
     let service = connect()?;
     let root = service_get_folder(&service, "\\")?;
     let mut listing = StartupListing::default();
@@ -107,7 +216,11 @@ fn collect_tasks() -> Result<StartupListing, Win32Error> {
         &mut seen,
         &mut listing.entries,
         &mut listing.failures,
+        references,
     );
+    if visited >= MAX_ITEMS {
+        *references = None;
+    }
     Ok(listing)
 }
 
@@ -118,6 +231,7 @@ fn walk_folder(
     seen: &mut HashSet<String>,
     entries: &mut Vec<StartupEntry>,
     failures: &mut Vec<StartupFailure>,
+    references: &mut Option<Vec<String>>,
 ) {
     if *visited >= MAX_ITEMS || depth > MAX_DEPTH {
         return;
@@ -133,7 +247,7 @@ fn walk_folder(
                     return;
                 }
                 *visited += 1;
-                if let Err(message) = read_task(&tasks, index, seen, entries) {
+                if let Err(message) = read_task(&tasks, index, seen, entries, references) {
                     failures.push(failure(message));
                 }
             }
@@ -142,6 +256,7 @@ fn walk_folder(
     }
 
     if depth >= MAX_DEPTH {
+        *references = None;
         return;
     }
 
@@ -169,7 +284,15 @@ fn walk_folder(
                 if is_microsoft_path(&path) {
                     continue;
                 }
-                walk_folder(&subfolder, depth + 1, visited, seen, entries, failures);
+                walk_folder(
+                    &subfolder,
+                    depth + 1,
+                    visited,
+                    seen,
+                    entries,
+                    failures,
+                    references,
+                );
             }
         }
         Err(error) => failures.push(failure(error.to_string())),
@@ -204,6 +327,7 @@ fn read_task(
     index: i32,
     seen: &mut HashSet<String>,
     entries: &mut Vec<StartupEntry>,
+    references: &mut Option<Vec<String>>,
 ) -> Result<(), String> {
     let variant = variant_i32(index);
     // SAFETY: the collection was fetched by walk_folder and the index is within
@@ -218,20 +342,33 @@ fn read_task(
     }
 
     let xml = task_xml(&task).map_err(|error| error.to_string())?;
+    if let Some(references) = references {
+        references.push(xml);
+        return Ok(());
+    }
     if !is_startup_task(&xml) {
         return Ok(());
     }
 
     let enabled = task_enabled(&task).map_err(|error| error.to_string())?;
     let command = parse_command(&xml);
-    entries.push(StartupEntry::new(
+    let mut entry = StartupEntry::new(
         name,
         command,
         StartupSource::ScheduledTask,
         task_scope(&xml),
         enabled,
         path,
-    ));
+    );
+    if xml.matches("<Command>").count() == 1 {
+        super::targets::resolve_task(
+            &mut entry,
+            &xml_tag(&xml, "Command").unwrap_or_default(),
+            &xml_tag(&xml, "WorkingDirectory").unwrap_or_default(),
+            &xml_tag(&xml, "Arguments").unwrap_or_default(),
+        );
+    }
+    entries.push(entry);
     Ok(())
 }
 
@@ -308,7 +445,7 @@ fn task_scope_with(
 ///
 /// `None` on any failure; callers keep the `%USERNAME%` fallback (the
 /// conservative outcome classifies unmatched tasks as machine-wide).
-fn current_user_sid() -> Option<String> {
+pub fn current_user_sid() -> Option<String> {
     let mut token = HANDLE(std::ptr::null_mut());
     // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no
     // closing, and `token` is a valid out pointer for the owned access token.

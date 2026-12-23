@@ -458,10 +458,10 @@ impl AppListModel {
                 continue;
             }
             filtered.push(index);
-            if app.estimated_size_bytes.unwrap_or(0) > 0 {
+            if app.footprint_bytes().unwrap_or(0) > 0 {
                 sized_visible += 1;
             }
-            if let Some(bytes) = app.estimated_size_bytes {
+            if let Some(bytes) = app.footprint_bytes() {
                 visible_total_bytes = visible_total_bytes.saturating_add(bytes);
             }
         }
@@ -541,40 +541,25 @@ impl AppListModel {
         true
     }
 
-    /// Apply one background directory-size estimate in place, keeping the
-    /// pre-formatted size text, visible totals and sort order coherent without
-    /// losing selection, focus or the range anchor.
-    pub fn apply_estimated_size(&mut self, app_id: &str, bytes: u64) -> bool {
-        let Some(index) = self.apps.iter().position(|app| app.id == app_id) else {
-            return false;
-        };
-        let previous = self.apps[index].estimated_size_bytes;
-        if previous == Some(bytes) {
-            return false;
-        }
-        self.apps[index].estimated_size_bytes = Some(bytes);
-        if let Some(size_text) = self.size_texts.get_mut(index) {
-            *size_text = format_size(Some(bytes));
-        }
-        if self.filtered_indices.contains(&index) {
-            let was_sized = previous.unwrap_or(0) > 0;
-            let is_sized = bytes > 0;
-            match (was_sized, is_sized) {
-                (false, true) => self.sized_visible += 1,
-                (true, false) => self.sized_visible = self.sized_visible.saturating_sub(1),
-                _ => {}
+    /// Update all affected rows in one pass. Re-sort only once per batch.
+    pub fn apply_storage(&mut self, sizes: Vec<(String, rbu_core::model::DiskUsage)>) -> bool {
+        let mut changed = false;
+        for (id, usage) in sizes {
+            let Some(&index) = self.app_index.get(&id) else {
+                continue;
+            };
+            let app = &mut self.apps[index];
+            if app.disk_usage == Some(usage) {
+                continue;
             }
-            self.visible_total_bytes = self
-                .visible_total_bytes
-                .saturating_sub(previous.unwrap_or(0))
-                .saturating_add(bytes);
+            app.disk_usage = Some(usage);
+            self.size_texts[index] = storage_text(app);
+            changed = true;
         }
-        if self.sort.key == SortKey::Size {
+        if changed {
             self.recompute();
-        } else {
-            self.revision = self.revision.wrapping_add(1);
         }
-        true
+        changed
     }
 
     /// Brings `id` back on screen for "Go to app".
@@ -845,7 +830,7 @@ impl AppListModel {
         self.apps
             .iter()
             .filter(|app| self.selected.contains(&app.id))
-            .filter_map(|app| app.estimated_size_bytes)
+            .filter_map(|app| app.footprint_bytes())
             .sum()
     }
 
@@ -970,11 +955,7 @@ impl AppListModel {
     fn rebuild_haystacks(&mut self) {
         // Search now compiles its own matcher; keep only the preformatted
         // display strings that used to share this rebuild point.
-        let size_texts = self
-            .apps
-            .iter()
-            .map(|app| format_size(app.estimated_size_bytes))
-            .collect();
+        let size_texts = self.apps.iter().map(storage_text).collect();
         let date_texts = self
             .apps
             .iter()
@@ -994,6 +975,18 @@ impl AppListModel {
         self.size_texts = size_texts;
         self.date_texts = date_texts;
         self.search_index = search_index;
+    }
+}
+
+fn storage_text(app: &AppEntry) -> String {
+    let text = format_size(app.footprint_bytes());
+    match app.disk_usage {
+        Some(u) if u.partial && app.estimated_size_bytes.is_some_and(|v| v > u.private()) => {
+            format!("~{text}")
+        }
+        Some(u) if u.partial => format!("≥{text}"),
+        None if app.estimated_size_bytes.is_some() => format!("~{text}"),
+        _ => text,
     }
 }
 
@@ -1596,7 +1589,7 @@ mod tests {
         );
         model.set_apps(vec![sized, app("Unsized")]);
 
-        assert_eq!(model.size_text(0), "1.5 KB");
+        assert_eq!(model.size_text(0), "~1.5 KB");
         assert_eq!(model.date_text(0), "2026-11-13");
         assert_eq!(model.size_text(1), "—");
         assert_eq!(model.date_text(1), "—");
@@ -2112,6 +2105,15 @@ mod tests {
 
     #[test]
     fn background_size_updates_texts_totals_sort_and_preserves_selection() {
+        let measure = |id: &str, program| {
+            vec![(
+                id.to_string(),
+                rbu_core::model::DiskUsage {
+                    program,
+                    ..Default::default()
+                },
+            )]
+        };
         let mut model = AppListModel::default();
         model.set_apps(vec![app("Alpha"), app("Beta")]);
         model.toggle_selection("Alpha");
@@ -2121,7 +2123,7 @@ mod tests {
         assert_eq!(model.size_text(0), "—");
         let before = model.revision;
 
-        assert!(model.apply_estimated_size("Alpha", 2048));
+        assert!(model.apply_storage(measure("Alpha", 2048)));
         assert_eq!(model.size_text(0), format_size(Some(2048)));
         assert!(model.has_sized());
         assert_eq!(model.sized_visible(), 1);
@@ -2130,8 +2132,8 @@ mod tests {
         assert!(model.selected.contains("Alpha"));
         assert_eq!(model.focused.as_deref(), Some("Beta"));
         assert_eq!(model.anchor.as_deref(), Some("Alpha"));
-        assert!(!model.apply_estimated_size("Alpha", 2048));
-        assert!(!model.apply_estimated_size("missing", 10));
+        assert!(!model.apply_storage(measure("Alpha", 2048)));
+        assert!(!model.apply_storage(measure("missing", 10)));
 
         // Sorting by Size re-runs recompute (reorder) without losing selection.
         model.sort = SortSpec {
@@ -2139,7 +2141,7 @@ mod tests {
             ascending: true,
         };
         model.recompute();
-        assert!(model.apply_estimated_size("Beta", 4096));
+        assert!(model.apply_storage(measure("Beta", 4096)));
         assert_eq!(
             model
                 .filtered_indices

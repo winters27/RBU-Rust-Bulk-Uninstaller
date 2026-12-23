@@ -50,6 +50,12 @@ pub fn rbu_local_dir() -> Option<PathBuf> {
 }
 
 impl SystemPaths {
+    pub(crate) fn local_low(&self) -> Option<PathBuf> {
+        self.user_profile
+            .as_ref()
+            .map(|profile| profile.join("AppData").join("LocalLow"))
+    }
+
     /// Detect roots from environment variables, with conventional fallbacks.
     pub fn detect() -> Self {
         let env = |name: &str| std::env::var_os(name).map(PathBuf::from);
@@ -66,7 +72,11 @@ impl SystemPaths {
                 .map(|profile| profile.join(r"AppData\Roaming"))
         });
         let program_data = env("PROGRAMDATA").or_else(|| Some(system_drive.join("ProgramData")));
-        let public_root = Some(system_drive.join(r"Users\Public"));
+        // "C:" is drive-relative. Never resolve a cleanup root from the working directory.
+        let public_root = env("PUBLIC").filter(|root| root.is_absolute()).or_else(|| {
+            let root = PathBuf::from(format!(r"{}\Users\Public", system_drive.display()));
+            root.is_absolute().then_some(root)
+        });
         let scoop_root =
             env("SCOOP").or_else(|| user_profile.as_ref().map(|profile| profile.join("scoop")));
         let start_menu_user = appdata

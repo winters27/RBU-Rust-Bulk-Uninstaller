@@ -113,8 +113,8 @@ fn show_left_column(
     if toggle_row(
         ui,
         &mut draft.preferences.backup_registry,
-        "Back up registry leftovers before cleanup",
-        "New uninstall runs start with this choice; the wizard's Safety step changes it per run",
+        "Clean up registry leftovers",
+        "Back up selected registry keys before deletion. Turn off to keep all registry leftovers.",
     ) {
         *dirty = true;
     }
@@ -603,7 +603,7 @@ mod tests {
                 "Quiet mode",
                 "Automatically end locking processes",
                 "Create restore point",
-                "Back up registry leftovers before cleanup",
+                "Clean up registry leftovers",
                 "Appearance",
                 "Theme",
                 "Classic BCU row tinting",

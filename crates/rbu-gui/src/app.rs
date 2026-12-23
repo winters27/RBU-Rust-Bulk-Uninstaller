@@ -109,6 +109,9 @@ pub struct RbuApp {
     /// current generation; drives the thin table progress indicator.
     enrichment_active: bool,
     enrichment_generation: u64,
+    pending_storage: Vec<(String, rbu_core::model::DiskUsage)>,
+    storage_table_rect: Option<egui::Rect>,
+    storage_map_rect: Option<egui::Rect>,
     treemap: ui::treemap::TreemapCache,
     /// One-shot request to scroll the table to this app id.
     scroll_to_focused: Option<ScrollRequest>,
@@ -327,6 +330,9 @@ impl RbuApp {
             flat_rows: FlatRowsCache::default(),
             enrichment_active: false,
             enrichment_generation: 0,
+            pending_storage: Vec::new(),
+            storage_table_rect: None,
+            storage_map_rect: None,
             treemap: ui::treemap::TreemapCache::default(),
             scroll_to_focused: None,
             window,
@@ -474,6 +480,8 @@ impl RbuApp {
         }
         let closing = ctx.input(|input| input.viewport().close_requested());
         self.drain_events(&ctx);
+        self.storage_table_rect = None;
+        self.storage_map_rect = None;
         self.handle_dropped_files(&ctx);
         self.record_wizard_history();
         self.apply_pending_reboot_history_update();
@@ -540,7 +548,6 @@ impl RbuApp {
             || (self.wizard.is_active() && self.wizard.is_busy())
             || self.startup.loading
             || self.startup.busy
-            || self.enrichment_active
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         }

@@ -1,8 +1,10 @@
 //! Windows startup entries: Run/RunOnce registry values, Startup folders, and
 //! logon/boot/registration scheduled tasks.
 
+mod backup;
 mod folder;
 mod registry;
+mod targets;
 mod tasks;
 
 use std::path::{Component, Path, PathBuf};
@@ -11,11 +13,48 @@ use rbu_core::{
     StartupEntry, StartupError, StartupListing, StartupScope, StartupStore, SystemPaths,
 };
 
+pub use folder::startup_file;
 use folder::StartupFolders;
 use registry::RegistryStartup;
+pub use targets::package_family;
 use tasks::TaskStartup;
+pub use tasks::{current_user_sid, task_references, Win32TaskFolders};
+
+fn local_file_exists(path: &Path) -> Option<bool> {
+    use crate::local_file::{resolve_local_file, LocalFile};
+    Some(resolve_local_file(path, 8)? != LocalFile::Missing)
+}
+
+/// Access errors and non-local paths do not prove a startup target is absent.
+pub fn confirmed_missing(path: &Path) -> bool {
+    local_file_exists(path) == Some(false)
+}
+
+/// Re-evaluate the target after its startup entry is gone. A new
+/// version can have a different path but still register the same family.
+pub fn missing_launcher_target(entry: &StartupEntry) -> Option<PathBuf> {
+    let launcher = entry.launch_path.as_ref()?.to_str()?;
+    if entry.scope != StartupScope::User {
+        return None;
+    }
+    let command = rbu_core::util::expand_env_vars(&entry.command);
+    let arguments = command
+        .trim_start()
+        .trim_start_matches('"')
+        .strip_prefix(launcher)?
+        .trim_start_matches('"')
+        .trim_start();
+    let mut check = entry.clone();
+    check.launch_path = None;
+    check.missing_target = None;
+    targets::resolve_task(&mut check, launcher, "", arguments);
+    targets::check_package(&mut check, targets::package_installed);
+    check.launch_path?;
+    check.missing_target
+}
 
 pub struct Win32StartupStore {
+    backup_root: Option<PathBuf>,
     registry: RegistryStartup,
     folders: StartupFolders,
     tasks: TaskStartup,
@@ -24,6 +63,10 @@ pub struct Win32StartupStore {
 impl Win32StartupStore {
     pub fn new(paths: &SystemPaths) -> Self {
         Self {
+            backup_root: paths
+                .local_appdata
+                .as_ref()
+                .map(|dir| dir.join("rbu").join("startup-backups")),
             registry: RegistryStartup::new(),
             folders: StartupFolders::new(paths),
             tasks: TaskStartup::new(),
@@ -33,11 +76,25 @@ impl Win32StartupStore {
 
 impl StartupStore for Win32StartupStore {
     fn entries(&self) -> StartupListing {
-        merge([
+        let mut listing = merge([
             self.registry.entries(),
             self.folders.entries(),
             self.tasks.entries(),
-        ])
+        ]);
+        for entry in &mut listing.entries {
+            if matches!(
+                entry.source,
+                rbu_core::StartupSource::Run | rbu_core::StartupSource::RunOnce
+            ) {
+                targets::resolve_command(entry);
+                if entry.launch_path.is_some() {
+                    entry.missing_target = missing_launcher_target(entry);
+                    continue;
+                }
+            }
+            targets::check_package(entry, targets::package_installed);
+        }
+        listing
     }
 
     fn set_enabled(&self, entry: &StartupEntry, enabled: bool) -> Result<(), StartupError> {
@@ -51,12 +108,16 @@ impl StartupStore for Win32StartupStore {
     }
 
     fn delete(&self, entry: &StartupEntry) -> Result<(), StartupError> {
+        let root = self
+            .backup_root
+            .as_deref()
+            .ok_or_else(|| StartupError::new(0, "Startup backup directory is unavailable."))?;
         match entry.source {
             rbu_core::StartupSource::Run | rbu_core::StartupSource::RunOnce => {
-                self.registry.delete(entry)
+                self.registry.delete(entry, root)
             }
-            rbu_core::StartupSource::StartupFolder => self.folders.delete(entry),
-            rbu_core::StartupSource::ScheduledTask => self.tasks.delete(entry),
+            rbu_core::StartupSource::StartupFolder => self.folders.delete(entry, root),
+            rbu_core::StartupSource::ScheduledTask => self.tasks.delete(entry, root),
         }
     }
 }

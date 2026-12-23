@@ -18,6 +18,8 @@ const PROTECTED_PREFIXES: &[&str] = &[
     r"software\microsoft\windows",
     r"software\microsoft\windows nt",
     r"software\classes",
+    r"software\registeredapplications",
+    r"software\wow6432node\registeredapplications",
     r"software\policies",
     r"software\microsoft\windows\currentversion\run",
     r"software\wow6432node\microsoft",

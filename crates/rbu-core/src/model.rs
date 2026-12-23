@@ -89,6 +89,27 @@ impl AppSource {
     }
 }
 
+/// Read-only metadata for one scan. Shared files do not contribute to
+/// the private footprint. Category labels are hints, never deletion rules.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DiskUsage {
+    pub program: u64,
+    pub cache: u64,
+    pub data: u64,
+    pub shared: u64,
+    pub logical: u64,
+    pub files: u64,
+    pub partial: bool,
+}
+
+impl DiskUsage {
+    pub fn private(self) -> u64 {
+        self.program
+            .saturating_add(self.data)
+            .saturating_add(self.cache)
+    }
+}
+
 /// A single installed application discovered from one or more sources.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppEntry {
@@ -105,6 +126,8 @@ pub struct AppEntry {
     pub quiet_uninstall_string: Option<String>,
     pub quiet_support: QuietSupport,
     pub estimated_size_bytes: Option<u64>,
+    #[serde(skip)]
+    pub disk_usage: Option<DiskUsage>,
     pub installer_type: InstallerType,
     pub architecture: Architecture,
     pub is_system_component: bool,
@@ -120,6 +143,18 @@ pub struct AppEntry {
 }
 
 impl AppEntry {
+    /// Measured private allocation when available. Preserve the provider's
+    /// estimate separately for comparison and as an immediate fallback.
+    pub fn footprint_bytes(&self) -> Option<u64> {
+        match self.disk_usage {
+            Some(usage) if usage.partial => {
+                Some(usage.private().max(self.estimated_size_bytes.unwrap_or(0)))
+            }
+            Some(usage) => Some(usage.private()),
+            None => self.estimated_size_bytes,
+        }
+    }
+
     /// Create an entry with neutral defaults. Providers fill in what they know.
     pub fn new(id: impl Into<String>, display_name: impl Into<String>, source: AppSource) -> Self {
         Self {
@@ -134,6 +169,7 @@ impl AppEntry {
             quiet_uninstall_string: None,
             quiet_support: QuietSupport::Unknown,
             estimated_size_bytes: None,
+            disk_usage: None,
             installer_type: InstallerType::Unknown,
             architecture: Architecture::Neutral,
             is_system_component: false,

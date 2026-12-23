@@ -198,7 +198,7 @@ fn group_identity(group_by: GroupBy, app: &AppEntry, today: Option<time::Date>) 
             },
         },
         GroupBy::Size => {
-            let (slug, label, rank) = size_identity(app.estimated_size_bytes);
+            let (slug, label, rank) = size_identity(app.footprint_bytes());
             GroupIdentity {
                 key: format!("size:{slug}"),
                 label: label.to_owned(),
@@ -264,7 +264,7 @@ fn flatten_at(
             total_bytes: None,
         });
         group.indices.push(index);
-        if let Some(bytes) = app.estimated_size_bytes {
+        if let Some(bytes) = app.footprint_bytes() {
             group.total_bytes = Some(group.total_bytes.unwrap_or(0).saturating_add(bytes));
         }
     }

@@ -12,6 +12,7 @@ use crate::ui::toolbar::{rescan_button, stacks};
 #[derive(Default)]
 pub(super) struct BarOutput {
     pub rescan: bool,
+    pub uninstall: bool,
     pub action: Option<BulkAction>,
     pub restart_as_admin: bool,
 }
@@ -61,16 +62,25 @@ pub(super) fn warnings(ui: &mut Ui, listing: &StartupListing, tokens: &theme::To
 }
 
 /// The shared command and filter bar plus the startup bulk actions.
-pub(super) fn toolbar(ui: &mut Ui, state: &mut StartupUiState, plan: &BulkPlan) -> BarOutput {
+pub(super) fn toolbar(
+    ui: &mut Ui,
+    state: &mut StartupUiState,
+    plan: &BulkPlan,
+    owner: Option<&str>,
+) -> BarOutput {
     let mut output = BarOutput::default();
     // The shared fixed threshold reserves the worst-case command and filter
     // labels; the decision depends only on viewport width.
     let stacked = stacks(ui.available_width());
 
-    if stacked {
+    if ui.available_width() < 800.0 {
+        ui.horizontal(|ui| search_cluster(ui, state));
+        ui.horizontal_wrapped(|ui| filter_cluster(ui, state));
+        ui.horizontal(|ui| action_cluster(ui, state, plan, owner, &mut output));
+    } else if stacked {
         ui.horizontal(|ui| {
             search_cluster(ui, state);
-            action_cluster(ui, state, plan, &mut output);
+            action_cluster(ui, state, plan, owner, &mut output);
         });
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
@@ -81,7 +91,7 @@ pub(super) fn toolbar(ui: &mut Ui, state: &mut StartupUiState, plan: &BulkPlan) 
             search_cluster(ui, state);
             filter_cluster(ui, state);
             // Last: the right-to-left child claims the remaining width.
-            action_cluster(ui, state, plan, &mut output);
+            action_cluster(ui, state, plan, owner, &mut output);
         });
     }
 
@@ -170,16 +180,19 @@ fn action_cluster(
     ui: &mut Ui,
     state: &mut StartupUiState,
     plan: &BulkPlan,
+    owner: Option<&str>,
     output: &mut BarOutput,
 ) {
     let selected = state.selection.count();
     let busy = state.busy;
     let blocked = selected > 0 && plan.is_empty();
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let label = if selected > 0 {
-            format!("Delete selected ({selected})")
+        let label = if selected == 1 {
+            "Remove entry".to_owned()
+        } else if selected > 0 {
+            format!("Remove entries ({selected})")
         } else {
-            "Delete selected".to_owned()
+            "Remove entries".to_owned()
         };
         let delete = ui
             .add_enabled_ui(!busy && selected > 0 && !blocked, |ui| {
@@ -189,9 +202,11 @@ fn action_cluster(
         let delete = if blocked {
             delete.on_disabled_hover_text(MACHINE_ELEVATION_REASON)
         } else if selected == 0 {
-            delete.on_disabled_hover_text("Select startup entries to delete")
+            delete.on_disabled_hover_text("Select startup entries to remove")
         } else {
-            delete.on_hover_text("Delete the selected startup entries")
+            delete.on_hover_text(
+                "Review removal of startup entries without running an app uninstaller.",
+            )
         };
         if delete.clicked() {
             output.action = Some(BulkAction::Delete);
@@ -209,6 +224,16 @@ fn action_cluster(
             .clicked()
         {
             output.rescan = true;
+        }
+
+        if let Some(name) = owner {
+            output.uninstall = ui
+                .add_enabled_ui(!busy && !state.loading, |ui| {
+                    secondary_button(ui, "Uninstall app…")
+                })
+                .inner
+                .on_hover_text(format!("Review uninstalling {name}"))
+                .clicked();
         }
 
         // Present only with a selection, mirroring `Export selected` next to the

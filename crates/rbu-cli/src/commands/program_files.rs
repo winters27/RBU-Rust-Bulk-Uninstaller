@@ -38,7 +38,8 @@ pub fn run(args: ProgramFilesArgs, context: &Context) -> Result<ExitStatus, Comm
     }
     let remaining = discovered.apps;
 
-    let scanner = rbu_core::ProgramFilesScanner::new(context.fs.clone(), &context.paths);
+    let scanner = rbu_core::ProgramFilesScanner::new(context.fs.clone(), &context.paths)
+        .with_services(context.registry.clone());
     let report = scanner.scan(&remaining);
     let targets = select_targets(&report.candidates, &args);
 

@@ -185,8 +185,8 @@ pub type StartupPresenceIndex = BTreeMap<String, StartupPresence>;
 
 /// Resolve the installed app that owns the executable a startup command runs.
 /// Thin wrapper so the table and the presence index share one linking rule.
-pub fn owner_app_id<'a>(owners: &'a InstallOwnerIndex, command: &str) -> Option<&'a str> {
-    owners.owner_of_command(command).map(|(app_id, _)| app_id)
+pub fn owner_app_id<'a>(owners: &'a InstallOwnerIndex, entry: &StartupEntry) -> Option<&'a str> {
+    entry.owner(owners).map(|(app_id, _)| app_id)
 }
 
 /// Aggregate startup entries into one presence value per owning app.
@@ -196,7 +196,7 @@ pub fn presence_for_entries(
 ) -> StartupPresenceIndex {
     let mut presence = StartupPresenceIndex::new();
     for entry in entries {
-        let Some(app_id) = owner_app_id(owners, &entry.command) else {
+        let Some(app_id) = owner_app_id(owners, entry) else {
             continue;
         };
         let slot = presence
@@ -1089,6 +1089,18 @@ mod tests {
             Some(&StartupPresence::Disabled)
         );
         assert_eq!(StartupPresence::default(), StartupPresence::None);
-        assert_eq!(super::owner_app_id(&owners, "not a command"), None);
+        assert_eq!(
+            super::owner_app_id(
+                &owners,
+                &entry(
+                    "Unknown",
+                    "not a command",
+                    StartupSource::Run,
+                    StartupScope::User,
+                    true
+                )
+            ),
+            None
+        );
     }
 }

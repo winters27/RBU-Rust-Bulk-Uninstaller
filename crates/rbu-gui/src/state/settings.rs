@@ -278,7 +278,7 @@ pub struct PersistedState {
     /// The per-run default for the wizard's "Quiet mode" option.
     #[serde(default = "default_quiet")]
     pub quiet: bool,
-    /// The per-run default for "Back up registry leftovers before cleanup".
+    /// The per-run default for "Clean up registry leftovers".
     /// The safety engine still refuses to delete registry leftovers without a
     /// `.reg` backup; this only remembers the user's choice.
     #[serde(default = "default_backup_registry")]

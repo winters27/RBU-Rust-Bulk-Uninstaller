@@ -8,9 +8,9 @@ use crate::state::view_model::{format_size, installer_label, quiet_label};
 use crate::state::wizard::{is_machine_wide, is_risky, WizardOptions, WizardState, WizardStep};
 use crate::theme;
 use crate::ui::{
-    badge, cleanup_status_label, cleanup_status_tone, confidence_tone, danger_button,
-    fluent_checkbox, fluent_checkbox_row, ghost_button, notice, primary_button, secondary_button,
-    section_title, status_label, status_tone, Tone,
+    badge, cleanup_status_label, cleanup_status_tone, danger_button, fluent_checkbox,
+    fluent_checkbox_row, ghost_button, notice, primary_button, secondary_button, section_title,
+    status_label, status_tone, Tone,
 };
 use crate::worker::GuiCommand;
 
@@ -64,7 +64,7 @@ pub struct WizardOutput {
 
 fn header_summary(apps: &[AppEntry]) -> String {
     let count = apps.len();
-    let known_size: u64 = apps.iter().filter_map(|app| app.estimated_size_bytes).sum();
+    let known_size: u64 = apps.iter().filter_map(|app| app.footprint_bytes()).sum();
     let noun = if count == 1 { "app" } else { "apps" };
     if known_size == 0 {
         format!("{count} {noun}")
@@ -73,6 +73,11 @@ fn header_summary(apps: &[AppEntry]) -> String {
     }
 }
 
+type IconResources<'a> = (
+    &'a mut crate::worker::icons::IconCache,
+    &'a Sender<crate::worker::icons::IconRequest>,
+);
+
 pub fn show(
     ui: &mut Ui,
     wizard: &mut WizardState,
@@ -80,20 +85,61 @@ pub fn show(
     elevated: bool,
     dead: &BTreeSet<String>,
 ) -> WizardOutput {
+    show_with_icons(ui, wizard, commands, elevated, dead, None)
+}
+
+pub(crate) fn show_with_icons(
+    ui: &mut Ui,
+    wizard: &mut WizardState,
+    commands: &Sender<GuiCommand>,
+    elevated: bool,
+    dead: &BTreeSet<String>,
+    icons: Option<IconResources<'_>>,
+) -> WizardOutput {
+    let available = ui.available_rect_before_wrap();
+    let width = available.width().min(760.0);
+    let inset = ((available.height() - 540.0) * 0.12).clamp(0.0, 64.0);
+    let mut bounds = available;
+    bounds.min.y += inset;
+    bounds.min.x = available.center().x - width * 0.5;
+    bounds.max.x = bounds.min.x + width;
+    let mut column = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(bounds)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    let ui = &mut column;
     let tokens = *theme::tokens(ui);
     if wizard.step == WizardStep::Done
         && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
     {
         wizard.close();
     }
-    ui.set_max_width(980.0);
+    ui.set_width(width);
     ui.horizontal(|ui| {
-        ui.label(theme::semibold("Bulk Uninstall", 16.0));
+        let title = if wizard.startup_review.is_some() {
+            "Startup leftovers"
+        } else if wizard.finder_name.is_some() {
+            "Find leftovers"
+        } else if wizard.is_force() {
+            "Force Uninstall"
+        } else if wizard.apps.len() == 1 {
+            "Uninstall app"
+        } else {
+            "Bulk Uninstall"
+        };
+        ui.label(theme::semibold(title, 18.0));
         ui.add_space(8.0);
         ui.label(
-            RichText::new(header_summary(&wizard.apps))
-                .size(11.0)
-                .color(tokens.text_muted),
+            RichText::new(wizard.startup_review.clone().unwrap_or_else(|| {
+                wizard
+                    .finder_name
+                    .as_ref()
+                    .map(|_| "Files and Windows registrations".to_owned())
+                    .unwrap_or_else(|| header_summary(&wizard.apps))
+            }))
+            .size(11.0)
+            .color(tokens.text_muted),
         );
     });
     if let Some(error) = &wizard.error {
@@ -101,7 +147,9 @@ pub fn show(
         notice(ui, Tone::Danger, error);
     }
     ui.add_space(10.0);
-    step_indicator(ui, wizard.step);
+    if wizard.finder_name.is_none() && wizard.startup_review.is_none() {
+        step_indicator(ui, wizard.step);
+    }
     ui.add_space(12.0);
 
     let mut output = WizardOutput {
@@ -110,19 +158,53 @@ pub fn show(
         saved_options: None,
     };
     let options = wizard.options.clone();
-    match wizard.step {
-        WizardStep::Review => {
-            output.restart = review::show(ui, wizard, elevated, dead, &mut output.remove_dead)
-        }
-        WizardStep::Options => output.restart = options::show(ui, wizard, commands, elevated),
-        WizardStep::Running => {
-            output.remove_dead = running::show(ui, wizard, commands, dead).unwrap_or_default()
-        }
-        WizardStep::Leftovers => leftovers::show(ui, wizard, commands, elevated),
-        WizardStep::Done => {
-            output.remove_dead =
-                done::show(ui, wizard, commands, elevated, dead).unwrap_or_default()
-        }
+    let step = wizard.step;
+    let setup = matches!(step, WizardStep::Review | WizardStep::Options);
+    let review_leftovers =
+        step == WizardStep::Leftovers && !wizard.leftover_scanning && !wizard.leftovers.is_empty();
+    if review_leftovers {
+        leftovers::toolbar(ui, wizard);
+    }
+    let review_leftovers = review_leftovers && !wizard.leftovers.is_empty();
+    let generation = if review_leftovers {
+        wizard.tree_generation
+    } else {
+        0
+    };
+    let reserve = if setup || review_leftovers { 48.0 } else { 0.0 };
+    ScrollArea::vertical()
+        .id_salt(("uninstall-body", step as u8, generation))
+        .auto_shrink([false, true])
+        .max_height((ui.available_height() - reserve).max(48.0))
+        .show(ui, |ui| match step {
+            WizardStep::Review => {
+                output.restart =
+                    review::show(ui, wizard, elevated, dead, &mut output.remove_dead, icons)
+            }
+            WizardStep::Options => output.restart = options::show(ui, wizard, elevated),
+            WizardStep::Running => {
+                output.remove_dead = running::show(ui, wizard, commands, dead).unwrap_or_default()
+            }
+            WizardStep::Leftovers => leftovers::show(ui, wizard, commands, elevated),
+            WizardStep::Done => {
+                output.remove_dead =
+                    done::show(ui, wizard, commands, elevated, dead).unwrap_or_default()
+            }
+        });
+    if review_leftovers {
+        leftovers::actions(ui, wizard, commands);
+    }
+    if setup {
+        ui.add_space(8.0);
+        ui.push_id(("wizard-actions", step as u8), |ui| {
+            action_row(ui, |ui| {
+                if step == WizardStep::Review {
+                    review::actions(ui, wizard);
+                } else {
+                    options::actions(ui, wizard, commands);
+                }
+            })
+        });
     }
     if wizard.options != options {
         output.saved_options = Some(wizard.options.clone());
@@ -132,8 +214,76 @@ pub fn show(
     output
 }
 
+fn record_advance(ui: &Ui, button: &egui::Response) {
+    button.surrender_focus();
+    let until = ui.input(|i| i.time) + rbu_win32::double_click_interval().as_secs_f64().max(0.5);
+    ui.data_mut(|d| d.insert_temp(egui::Id::new("rbu.wizard-advance"), (button.rect, until)));
+}
+
+fn deliberate_click(ui: &Ui, button: &egui::Response) -> bool {
+    if !button.clicked() || button.double_clicked() || button.triple_clicked() {
+        return false;
+    }
+    if button.clicked_by(egui::PointerButton::Primary) {
+        let previous =
+            ui.data(|d| d.get_temp::<(egui::Rect, f64)>(egui::Id::new("rbu.wizard-advance")));
+        if let Some((rect, until)) = previous {
+            return ui.input(|i| i.time) > until
+                || !button
+                    .interact_pointer_pos()
+                    .is_some_and(|p| rect.expand(5.0).contains(p));
+        }
+    }
+    !ui.input(|i| {
+        i.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: Key::Enter | Key::Space,
+                    pressed: true,
+                    repeat: true,
+                    ..
+                }
+            )
+        })
+    })
+}
+
+fn action_row(ui: &mut Ui, actions: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 28.0),
+        Layout::right_to_left(Align::Center),
+        actions,
+    );
+}
+
 fn step_indicator(ui: &mut Ui, step: WizardStep) {
     let tokens = *theme::tokens(ui);
+    let label_width: f32 = STEPS
+        .iter()
+        .map(|(_, label)| {
+            ui.painter()
+                .layout_no_wrap(
+                    (*label).into(),
+                    egui::FontId::proportional(12.0),
+                    tokens.text,
+                )
+                .size()
+                .x
+        })
+        .sum();
+    let badge_width = if step == WizardStep::Done { 96.0 } else { 0.0 };
+    let fixed = label_width + 4.0 * 20.0 + 10.0 * ui.spacing().item_spacing.x + badge_width;
+    let connector = ((ui.available_width() - fixed - 3.0) / 3.0).max(10.0);
+    if ui.available_width() < 445.0 && step != WizardStep::Done {
+        if let Some(i) = STEPS.iter().position(|(s, _)| *s == step) {
+            ui.label(theme::semibold(
+                format!("Step {} of 4 · {}", i + 1, STEPS[i].1),
+                12.0,
+            ));
+        }
+        return;
+    }
     ui.horizontal(|ui| {
         for (index, (candidate, label)) in STEPS.iter().enumerate() {
             let state = step_state(step, *candidate);
@@ -163,7 +313,8 @@ fn step_indicator(ui: &mut Ui, step: WizardStep) {
                     }),
             );
             if index + 1 < STEPS.len() {
-                let (line, _) = ui.allocate_exact_size(egui::vec2(20.0, 1.0), egui::Sense::hover());
+                let (line, _) =
+                    ui.allocate_exact_size(egui::vec2(connector, 1.0), egui::Sense::hover());
                 ui.painter().rect_filled(line, 0.0, tokens.border);
             }
         }
@@ -276,7 +427,7 @@ mod tests {
         vec![alpha, beta]
     }
 
-    /// Painted audit of the wizard: no text escapes the 980px content column, the
+    /// Painted audit of the wizard: no text escapes the setup column, the
     /// step indicator and cards paint, and every structural hairline is opaque in
     /// both themes.
     #[test]
@@ -323,7 +474,7 @@ mod tests {
                         "Quiet mode",
                         "Automatically end locking processes",
                         "Create restore point",
-                        "Back up registry leftovers before cleanup",
+                        "Clean up registry leftovers",
                     ] {
                         assert!(
                             text_color(&shapes, label).is_some(),
@@ -348,6 +499,187 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn setup_uses_a_centered_column_and_a_content_height_footer() {
+        use crate::state::wizard::WizardState;
+        use crate::test_support::{paint, texts, THEMES};
+
+        for theme in THEMES {
+            for (width, height) in [(960.0, 520.0), (1974.0, 1060.0), (2960.0, 1696.0)] {
+                let (commands, _rx) = std::sync::mpsc::channel();
+                let mut wizard = WizardState::default();
+                wizard.open(vec![sample_apps().remove(0)]);
+                let shapes = paint(width, height, theme, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    super::show(ui, &mut wizard, &commands, true, &Default::default());
+                });
+                let labels = texts(&shapes);
+                let rect = |s: &str| {
+                    labels
+                        .iter()
+                        .find(|(label, _)| label.starts_with(s))
+                        .unwrap()
+                        .1
+                };
+                assert!((rect("Uninstall app").left() - (width - 760.0) / 2.0).abs() < 3.0);
+                let next = rect("Next");
+                assert!(next.right() < (width + 760.0) / 2.0);
+                assert!((0.0..48.0).contains(&(next.top() - rect("After uninstall").bottom())));
+                assert!(rect("Remove from list").right() <= next.right());
+                assert!(labels
+                    .iter()
+                    .any(|(s, _)| s.contains("Alpha Corp") && s.contains("1.2.3")));
+                assert!(!labels.iter().any(|(s, _)| s.contains("Unknown")));
+            }
+        }
+    }
+
+    #[test]
+    fn enter_cannot_carry_focus_from_next_to_start() {
+        use crate::state::wizard::{UninstallMode, WizardState};
+        use crate::test_support::texts;
+        for force in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            let (commands, rx) = std::sync::mpsc::channel();
+            let mut wizard = WizardState::default();
+            wizard.open(sample_apps());
+            if force {
+                wizard.set_mode(UninstallMode::Force);
+                wizard.force_confirmed = true;
+            }
+            let frame = |wizard: &mut WizardState, events| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(960.0, 530.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        super::show(ui, wizard, &commands, true, &Default::default());
+                    },
+                )
+            };
+            let key = |key, pressed, repeat| egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&mut wizard, vec![]);
+            let output = frame(&mut wizard, vec![]);
+            let next = texts(&output.shapes)
+                .into_iter()
+                .find(|(s, _)| s == "Next")
+                .unwrap()
+                .1
+                .center();
+            let mut focused = false;
+            for _ in 0..16 {
+                frame(&mut wizard, vec![key(egui::Key::Tab, true, false)]);
+                frame(&mut wizard, vec![key(egui::Key::Tab, false, false)]);
+                if ctx
+                    .memory(|m| m.focused())
+                    .and_then(|id| ctx.read_response(id))
+                    .is_some_and(|r| r.rect.contains(next))
+                {
+                    focused = true;
+                    break;
+                }
+            }
+            assert!(focused, "Next must be keyboard reachable");
+            let enter = egui::Key::Enter;
+            frame(&mut wizard, vec![key(enter, true, false)]);
+            assert_eq!(wizard.step, WizardStep::Options);
+            frame(&mut wizard, vec![key(enter, false, false)]);
+            frame(&mut wizard, vec![key(enter, true, false)]);
+            frame(&mut wizard, vec![key(enter, true, true)]);
+            assert_eq!(wizard.step, WizardStep::Options);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn double_click_on_next_never_starts_the_run() {
+        use crate::state::wizard::WizardState;
+        use crate::test_support::texts;
+
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let (commands, rx) = std::sync::mpsc::channel();
+        let mut wizard = WizardState::default();
+        wizard.open(
+            (0..18)
+                .map(|i| {
+                    let mut app = sample_apps().remove(0);
+                    app.id = i.to_string();
+                    app
+                })
+                .collect(),
+        );
+        let frame = |wizard: &mut WizardState, time, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 380.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    super::show(ui, wizard, &commands, true, &Default::default());
+                },
+            )
+        };
+        let button = |frame: egui::FullOutput, text: &str| {
+            texts(&frame.shapes)
+                .into_iter()
+                .find(|(s, _)| s == text)
+                .unwrap()
+                .1
+        };
+        let click = |wizard: &mut WizardState, pos, time: f64| {
+            frame(wizard, time, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(
+                    wizard,
+                    time + if pressed { 0.01 } else { 0.02 },
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+        };
+        frame(&mut wizard, 0.0, vec![]);
+        let next = button(frame(&mut wizard, 0.1, vec![]), "Next").center();
+        assert!(next.y < 380.0);
+        click(&mut wizard, next, 0.2);
+        assert_eq!(wizard.step, WizardStep::Options);
+        frame(&mut wizard, 0.23, vec![]);
+        let start = button(frame(&mut wizard, 0.24, vec![]), "Start uninstall");
+        assert!(start.contains(next), "{start:?} did not overlap {next:?}");
+        click(&mut wizard, next, 0.26);
+        assert_eq!(wizard.step, WizardStep::Options);
+        assert!(rx.try_recv().is_err());
+        click(&mut wizard, next, 0.62);
+        assert_eq!(wizard.step, WizardStep::Options);
+        assert!(rx.try_recv().is_err());
+        click(&mut wizard, start.center(), 6.0);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(crate::worker::GuiCommand::StartUninstall { .. })
+        ));
     }
 
     /// The consent modal shows the app's display name and a live remaining
@@ -543,7 +875,7 @@ mod tests {
                 "Disable task",
                 "Open in Regedit",
                 "Open Services",
-                "manual review",
+                "Manual review",
             ] {
                 assert!(
                     text_color(&shapes, label).is_some(),

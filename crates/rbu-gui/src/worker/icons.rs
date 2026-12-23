@@ -422,7 +422,19 @@ fn icon_candidates(app: &AppEntry) -> Vec<Candidate> {
 /// A Startup-folder shortcut or a task action that names no `.exe` yields `None`,
 /// so the table falls back to the linked app's icon and then to the monogram.
 pub fn startup_icon_spec(entry: &StartupEntry) -> Option<String> {
-    exe_path_from_command(&entry.command).map(|path| path.display().to_string())
+    if let Some(path) = &entry.launch_path {
+        // Scripts normally have no embedded artwork. Use the owning app icon.
+        return path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("ico"))
+            .then(|| path.display().to_string());
+    }
+    if entry.missing_target.is_some() {
+        return None;
+    }
+    exe_path_from_command(&entry.command)
+        .filter(|path| path.is_absolute())
+        .map(|path| path.display().to_string())
 }
 
 #[cfg(test)]

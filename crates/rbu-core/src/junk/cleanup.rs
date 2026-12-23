@@ -1,5 +1,7 @@
 //! Reversible cleanup orchestration.
 
+use super::{CleanupChoice, FolderSelection};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -24,6 +26,12 @@ pub struct CleanupOptions {
     /// candidates are still rejected by the safety re-check.
     #[serde(default)]
     pub allow_risky: bool,
+    /// Allow AppData folders at the selected confidence without authorizing other review-only items.
+    #[serde(default)]
+    pub include_app_data: bool,
+    /// Only the review UI can opt in. CLI confidence is insufficient.
+    #[serde(default)]
+    pub reviewed_user_data: bool,
     pub delete_mode: DeleteMode,
     pub permanent_fallback: bool,
     /// Opt-in: when a delete fails because a process holds the path, register
@@ -41,6 +49,8 @@ impl Default for CleanupOptions {
             min_confidence: ConfidenceLevel::Good,
             allow_questionable: false,
             allow_risky: false,
+            reviewed_user_data: false,
+            include_app_data: false,
             delete_mode: DeleteMode::RecycleBin,
             permanent_fallback: false,
             schedule_reboot_delete: false,
@@ -109,6 +119,7 @@ pub struct CleanupEngine {
     /// Only set when the caller opted into reboot scheduling; without it the
     /// engine reports locked paths and deletes nothing extra.
     rebooter: Option<Arc<dyn RebootDeleter>>,
+    tasks: Option<Arc<dyn super::TaskFolders>>,
 }
 
 impl CleanupEngine {
@@ -130,7 +141,13 @@ impl CleanupEngine {
             paths,
             options,
             rebooter: None,
+            tasks: None,
         }
+    }
+
+    pub fn with_task_folders(mut self, tasks: Arc<dyn super::TaskFolders>) -> Self {
+        self.tasks = Some(tasks);
+        self
     }
 
     /// Opt in to registering locked leftovers for deletion at the next reboot.
@@ -146,11 +163,36 @@ impl CleanupEngine {
         uninstalled: &[AppEntry],
         remaining: &[AppEntry],
     ) -> CleanupReport {
+        self.run_reviewed(
+            candidates,
+            uninstalled,
+            remaining,
+            &candidates
+                .iter()
+                .map(|c| (c.id.clone(), CleanupChoice::Whole))
+                .collect(),
+        )
+    }
+
+    pub fn run_reviewed(
+        &self,
+        candidates: &[JunkCandidate],
+        uninstalled: &[AppEntry],
+        remaining: &[AppEntry],
+        choices: &BTreeMap<String, CleanupChoice>,
+    ) -> CleanupReport {
         let safety = SafetyEngine::new(self.fs.as_ref(), &self.paths, remaining);
         let mut report = CleanupReport::default();
         let mut selected = Vec::new();
 
         for candidate in candidates {
+            let Some(choice) = choices.get(&candidate.id) else {
+                continue;
+            };
+            if let Some(conflict) = selection_conflict(candidate, candidates, choices) {
+                report.results.push(skip(candidate, &conflict));
+                continue;
+            }
             let Some(app) = uninstalled
                 .iter()
                 .find(|app| candidate.app_ids.iter().any(|id| id == &app.id))
@@ -161,6 +203,35 @@ impl CleanupEngine {
                 ));
                 continue;
             };
+
+            if matches!(
+                candidate.kind,
+                JunkKind::TaskFolder | JunkKind::RegisteredApplication | JunkKind::EmptyRegistryKey
+            ) || candidate.registration.is_some()
+            {
+                if !self.options.reviewed_user_data
+                    || !self.options.allow_questionable
+                    || self.options.min_confidence > ConfidenceLevel::Questionable
+                    || candidate.manual_only
+                    || candidate.hard_blocked
+                    || !matches!(choice, CleanupChoice::Whole)
+                    || candidate.registry_key.is_some()
+                    || candidate.path.is_some()
+                    || !candidate.registration.as_ref().is_some_and(|r| {
+                        r.matches(app, candidate, remaining)
+                            && r.current(self.registry.as_ref(), self.tasks.as_deref()) == Ok(true)
+                    })
+                {
+                    report.results.push(skip(
+                        candidate,
+                        "Registration changed or could not be verified. Scan again.",
+                    ));
+                } else {
+                    selected.push(candidate.clone());
+                }
+                continue;
+            }
+            let mut fresh = crate::safety::FolderPreview::default();
             let assessment = match (&candidate.registry_key, &candidate.path) {
                 (Some(key), _) if candidate.kind.is_registry() => {
                     let role = match candidate.kind {
@@ -185,7 +256,12 @@ impl CleanupEngine {
                     } else {
                         PathRole::AppDataDirectory
                     };
-                    safety.assess_path(app, path, &role)
+                    safety.assess_with_preview(
+                        app,
+                        path,
+                        &role,
+                        candidate.contents.as_ref().map(|_| &mut fresh),
+                    )
                 }
                 _ => {
                     report
@@ -194,6 +270,25 @@ impl CleanupEngine {
                     continue;
                 }
             };
+            if candidate.kind == JunkKind::AppDataDirectory
+                && !self.options.reviewed_user_data
+                && !self.options.include_app_data
+            {
+                report.results.push(skip(
+                    candidate,
+                    "application data requires explicit selection",
+                ));
+                continue;
+            }
+            if candidate.requires_review
+                && candidate.kind != JunkKind::AppDataDirectory
+                && !self.options.reviewed_user_data
+            {
+                report
+                    .results
+                    .push(skip(candidate, "saved data requires explicit selection"));
+                continue;
+            }
             if candidate.manual_only {
                 report.results.push(skip(
                     candidate,
@@ -237,6 +332,34 @@ impl CleanupEngine {
                 ));
                 continue;
             }
+            if let Some(tree) = &candidate.contents {
+                if tree.as_ref() != &fresh
+                    || assessment.stats.is_none()
+                    || candidate.file_count != assessment.stats.map(|(_, files)| files)
+                    || candidate.size_bytes != assessment.stats.map(|(bytes, _)| bytes)
+                {
+                    report.results.push(skip(
+                        candidate,
+                        "Folder contents changed. Scan again before cleaning.",
+                    ));
+                    continue;
+                }
+            }
+            if let CleanupChoice::Only(pick) = choice {
+                if candidate.contents.as_ref() != Some(&pick.tree)
+                    || candidate.registry_key.is_some()
+                    || candidate.path.is_none()
+                    || !self.options.reviewed_user_data
+                    || self.options.schedule_reboot_delete
+                    || pick.summary() != super::Mark::Mixed
+                {
+                    report.results.push(skip(
+                        candidate,
+                        "Invalid folder selection. Scan again before cleaning.",
+                    ));
+                    continue;
+                }
+            }
             selected.push(candidate.clone());
         }
 
@@ -257,14 +380,19 @@ impl CleanupEngine {
             .iter()
             .filter_map(|candidate| candidate.registry_key.clone())
             .collect();
-        if !registry_keys.is_empty() {
+        let registrations: Vec<_> = selected
+            .iter()
+            .filter_map(|c| c.registration.as_ref()?.backup())
+            .collect();
+        if !registry_keys.is_empty() || !registrations.is_empty() {
             let root = self.backup_root();
             let backup = root.as_deref().map(|root| {
-                RegistryBackup::build(
+                RegistryBackup::build_reviewed(
                     self.registry.as_ref(),
                     self.writer.as_ref(),
                     root,
                     &registry_keys,
+                    &registrations,
                 )
             });
             match backup {
@@ -304,6 +432,9 @@ impl CleanupEngine {
             .iter()
             .filter(|candidate| candidate.kind.is_registry())
         {
+            if candidate.registration.is_some() {
+                continue;
+            }
             let Some(key) = &candidate.registry_key else {
                 continue;
             };
@@ -315,9 +446,27 @@ impl CleanupEngine {
                 });
         }
 
+        for candidate in &selected {
+            if let Some(registration) = &candidate.registration {
+                report.results.push(
+                    match registration.remove(
+                        self.registry.as_ref(),
+                        self.registry_writer.as_ref(),
+                        self.tasks.as_deref(),
+                    ) {
+                        Ok(()) => cleaned(candidate, "Removed and verified"),
+                        Err(message) => failed(candidate, message),
+                    },
+                );
+            }
+        }
+
+        // A complete reviewed parent already includes its children. Recycling
+        // them first would invalidate the parent's snapshot and double-count bytes.
+        let mut included = BTreeMap::<String, Vec<String>>::new();
         let mut files: Vec<&JunkCandidate> = selected
             .iter()
-            .filter(|candidate| !candidate.kind.is_registry())
+            .filter(|candidate| !candidate.kind.is_registry() && candidate.registration.is_none())
             .collect();
         files.sort_by_key(|candidate| {
             std::cmp::Reverse(
@@ -329,6 +478,30 @@ impl CleanupEngine {
             )
         });
         for candidate in files {
+            if let Some(parent) = candidates
+                .iter()
+                .filter(|other| {
+                    other.contents.is_some()
+                        && matches!(choices.get(&other.id), Some(CleanupChoice::Whole))
+                        && contains_candidate(other, candidate)
+                })
+                .min_by_key(|other| other.path.as_ref().map(|p| p.components().count()))
+            {
+                included
+                    .entry(parent.id.clone())
+                    .or_default()
+                    .push(candidate.display.clone());
+                continue;
+            }
+            if candidates.iter().any(|other| {
+                contains_candidate(candidate, other) && !selected.iter().any(|s| s.id == other.id)
+            }) {
+                report.results.push(skip(
+                    candidate,
+                    "An inner selection could not be verified. Scan again.",
+                ));
+                continue;
+            }
             let Some(path) = &candidate.path else {
                 continue;
             };
@@ -354,6 +527,29 @@ impl CleanupEngine {
                     .results
                     .push(skip(candidate, "publisher folder is no longer empty"));
                 continue;
+            }
+            if let Some(CleanupChoice::Only(pick)) = choices.get(&candidate.id) {
+                self.recycle_selected(candidate, path, pick, &mut report);
+                continue;
+            }
+            if let Some(tree) = &candidate.contents {
+                let mut now = crate::safety::FolderPreview::default();
+                if path.ancestors().any(|p| self.fs.is_reparse_point(p))
+                    || !self.fs.is_dir(path)
+                    || !crate::safety::inspect_directory_tree(
+                        self.fs.as_ref(),
+                        path,
+                        &PathRole::AppDataDirectory,
+                        Some(&mut now),
+                    )
+                    .is_ok_and(|check| check.block_reason().is_none() && now == **tree)
+                {
+                    report.results.push(skip(
+                        candidate,
+                        "Folder changed. Scan again before cleaning.",
+                    ));
+                    continue;
+                }
             }
             match self.remover.remove(path, self.options.delete_mode) {
                 Ok(RemoveOutcome::Recycled) => {
@@ -401,7 +597,64 @@ impl CleanupEngine {
             }
         }
 
+        for result in &mut report.results {
+            if let Some(children) = included.remove(&result.candidate_id) {
+                result
+                    .display
+                    .push_str(&format!(" (including {})", children.join(", ")));
+            }
+        }
         report
+    }
+
+    fn recycle_selected(
+        &self,
+        candidate: &JunkCandidate,
+        root: &std::path::Path,
+        pick: &FolderSelection,
+        report: &mut CleanupReport,
+    ) {
+        let Some(targets) = pick.targets(root) else {
+            report.results.push(skip(
+                candidate,
+                "Invalid folder selection. Rescan before cleanup.",
+            ));
+            return;
+        };
+        for (path, index) in targets {
+            let mut result = CleanupResult {
+                candidate_id: candidate.id.clone(),
+                kind: candidate.kind,
+                display: path.display().to_string(),
+                status: CleanupStatus::Skipped,
+                message: "Path changed. Scan again before cleaning.".into(),
+            };
+            if path.starts_with(root)
+                && path != root
+                && !path.ancestors().any(|p| self.fs.is_reparse_point(p))
+                && pick.unchanged(self.fs.as_ref(), &path, index)
+            {
+                match self.remover.remove(&path, DeleteMode::RecycleBin) {
+                    Ok(RemoveOutcome::Recycled) => {
+                        result.status = CleanupStatus::Recycled;
+                        result.message = "moved to Recycle Bin".into();
+                    }
+                    Ok(RemoveOutcome::PermanentlyDeleted) => {
+                        result.status = CleanupStatus::Cleaned;
+                        result.message = "deleted permanently".into();
+                    }
+                    Err(error) => {
+                        result.status = CleanupStatus::Failed;
+                        result.message = error.to_string();
+                    }
+                }
+            } else {
+                result.message = "Path changed. Stopped cleaning this folder. Scan again.".into();
+                report.results.push(result);
+                break;
+            }
+            report.results.push(result);
+        }
     }
 
     /// Opt-in reboot fallback for one locked path.
@@ -453,6 +706,56 @@ impl CleanupEngine {
         let base = self.paths.local_appdata.as_ref()?.join(r"rbu\backups");
         Some(base.join(time::OffsetDateTime::now_utc().unix_timestamp().to_string()))
     }
+}
+
+fn contains_candidate(parent: &JunkCandidate, child: &JunkCandidate) -> bool {
+    use crate::util::{is_path_child, normalize_path_key};
+    parent.id != child.id
+        && parent
+            .path
+            .as_ref()
+            .zip(child.path.as_ref())
+            .is_some_and(|(outer, inner)| {
+                is_path_child(&normalize_path_key(inner), &normalize_path_key(outer))
+            })
+}
+
+fn selection_conflict(
+    candidate: &JunkCandidate,
+    candidates: &[JunkCandidate],
+    choices: &BTreeMap<String, CleanupChoice>,
+) -> Option<String> {
+    use crate::util::{normalize_path_key, path_is_within};
+    let path = candidate.path.as_ref()?;
+    let key = normalize_path_key(path);
+    for other in candidates {
+        if other.id == candidate.id {
+            continue;
+        }
+        let Some(other_path) = &other.path else {
+            continue;
+        };
+        let other_key = normalize_path_key(other_path);
+        let inner = path_is_within(&other_key, &key);
+        let outer = path_is_within(&key, &other_key);
+        if (inner
+            && (!matches!(choices.get(&other.id), Some(CleanupChoice::Whole))
+                || matches!(choices.get(&candidate.id), Some(CleanupChoice::Only(_)))))
+            || (outer && matches!(choices.get(&other.id), Some(CleanupChoice::Only(_))))
+        {
+            let (parent, child) = if inner {
+                (path, other_path)
+            } else {
+                (other_path, path)
+            };
+            return Some(format!(
+                "{} contains {}. Uncheck the outer folder and review the inner folder separately.",
+                parent.display(),
+                child.display()
+            ));
+        }
+    }
+    None
 }
 
 fn cleaned(candidate: &JunkCandidate, message: &str) -> CleanupResult {

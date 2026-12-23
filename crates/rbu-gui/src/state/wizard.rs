@@ -209,6 +209,12 @@ impl ManualAction {
 
 pub struct WizardState {
     pub open: bool,
+    pub startup_review: Option<String>,
+    pub startup_error: Option<String>,
+    pub linked_startup: Vec<rbu_core::StartupEntry>,
+    pub confirm_startup: Option<String>,
+    pub finder_name: Option<String>,
+    pub finder_searched: bool,
     pub step: WizardStep,
     pub apps: Vec<AppEntry>,
     /// Display names of protected apps the queue refused to take. The Review
@@ -231,6 +237,10 @@ pub struct WizardState {
     pub leftovers: Vec<JunkCandidate>,
     pub leftover_failures: Vec<JunkFailure>,
     pub leftover_selected: BTreeSet<String>,
+    pub partial: BTreeMap<String, rbu_core::junk::FolderSelection>,
+    pub tree_generation: u64,
+    pub trees_open: bool,
+    rescan_pending: bool,
     /// Explicit power-user opt-in for bad-rated, non-hard-blocked leftovers.
     /// Always false for a fresh scan; locking again clears risky selections.
     pub leftover_risky_unlocked: bool,
@@ -250,7 +260,7 @@ pub struct WizardState {
     /// The queue run currently owns the worker (until its terminal Finished event).
     pub queue_running: bool,
     /// Apps whose native uninstaller is running now (parallel workers can overlap).
-    pub active_running_apps: BTreeSet<String>,
+    pub active_running_apps: BTreeMap<String, std::time::Instant>,
     /// Apps currently sleeping in their automatic retry wait.
     pub retrying_apps: BTreeSet<String>,
     /// At least one uninstall or leftover cleanup succeeded.
@@ -271,7 +281,7 @@ pub struct WizardState {
     manual_retry_counts: BTreeMap<String, u32>,
     /// Failed/waiting rows whose Retry request is in flight, to prevent double-clicks.
     retry_pending: BTreeSet<String>,
-    /// Active apps for which Terminate Hung was already requested this attempt.
+    /// Active apps for which End process was already requested this attempt.
     terminate_requested: BTreeSet<String>,
 }
 
@@ -279,6 +289,12 @@ impl Default for WizardState {
     fn default() -> Self {
         Self {
             open: false,
+            startup_review: None,
+            startup_error: None,
+            linked_startup: Vec::new(),
+            confirm_startup: None,
+            finder_name: None,
+            finder_searched: false,
             step: WizardStep::Review,
             apps: Vec::new(),
             protected_skipped: Vec::new(),
@@ -294,6 +310,10 @@ impl Default for WizardState {
             leftovers: Vec::new(),
             leftover_failures: Vec::new(),
             leftover_selected: BTreeSet::new(),
+            partial: BTreeMap::new(),
+            tree_generation: 0,
+            trees_open: true,
+            rescan_pending: false,
             leftover_risky_unlocked: false,
             leftover_scanning: false,
             cleanup: None,
@@ -304,7 +324,7 @@ impl Default for WizardState {
             aborted: false,
             error: None,
             queue_running: false,
-            active_running_apps: BTreeSet::new(),
+            active_running_apps: BTreeMap::new(),
             retrying_apps: BTreeSet::new(),
             did_modify_apps: false,
             did_execute_apps: false,
@@ -333,6 +353,12 @@ impl WizardState {
             return;
         }
         self.open = true;
+        self.startup_review = None;
+        self.startup_error = None;
+        self.linked_startup.clear();
+        self.confirm_startup = None;
+        self.finder_name = None;
+        self.finder_searched = false;
         self.step = WizardStep::Review;
         self.apps = apps;
         self.protected_skipped.clear();
@@ -347,6 +373,7 @@ impl WizardState {
         self.consent = None;
         self.leftovers.clear();
         self.leftover_failures.clear();
+        self.partial.clear();
         self.leftover_selected.clear();
         self.leftover_risky_unlocked = false;
         self.leftover_scanning = false;
@@ -371,7 +398,30 @@ impl WizardState {
         self.terminate_requested.clear();
     }
 
+    pub fn open_startup_review(&mut self, name: String) {
+        *self = Self {
+            open: true,
+            step: WizardStep::Leftovers,
+            startup_review: Some(name),
+            tree_generation: self.tree_generation,
+            ..Default::default()
+        };
+    }
+
+    pub fn open_finder(&mut self) {
+        *self = Self {
+            open: true,
+            step: WizardStep::Leftovers,
+            finder_name: Some(String::new()),
+            tree_generation: self.tree_generation,
+            ..Default::default()
+        };
+    }
+
     pub fn close(&mut self) {
+        if self.cleanup_pending && self.confirm_startup.is_some() {
+            return;
+        }
         self.open = false;
         self.consent = None;
     }
@@ -441,11 +491,11 @@ impl WizardState {
             })
     }
 
-    /// Terminate Hung targets only an app whose native process is actually active.
+    /// End process targets only an app whose native process is actually active.
     pub fn can_terminate_app(&self, app_id: &str) -> bool {
         self.queue_running
             && !self.is_force()
-            && self.active_running_apps.contains(app_id)
+            && self.active_running_apps.contains_key(app_id)
             && !self.terminate_requested.contains(app_id)
             && self
                 .apps
@@ -459,7 +509,7 @@ impl WizardState {
     /// True while at least one running app can be terminated.
     pub fn can_terminate_hung(&self) -> bool {
         self.active_running_apps
-            .iter()
+            .keys()
             .any(|app_id| self.can_terminate_app(app_id))
     }
 
@@ -474,6 +524,10 @@ impl WizardState {
             .manual_retry_counts
             .entry(app_id.to_owned())
             .or_insert(0) += 1;
+    }
+
+    pub fn stop_pending(&self, app_id: &str) -> bool {
+        self.terminate_requested.contains(app_id)
     }
 
     pub fn note_terminate_requested(&mut self, app_id: &str) {
@@ -625,7 +679,8 @@ impl WizardState {
                 self.retry_pending.remove(&app_id);
                 self.retrying_apps.remove(&app_id);
                 self.terminate_requested.remove(&app_id);
-                self.active_running_apps.insert(app_id);
+                self.active_running_apps
+                    .insert(app_id, std::time::Instant::now());
                 self.log.push(format!(
                     "Starting {display_name} (attempt {attempt}): {command}"
                 ));
@@ -770,6 +825,7 @@ impl WizardState {
         }
         self.leftover_scanning = true;
         self.leftovers.clear();
+        self.partial.clear();
         self.leftover_selected.clear();
         self.leftover_risky_unlocked = false;
         self.leftover_failures.clear();
@@ -789,17 +845,40 @@ impl WizardState {
         self.log.push(message);
     }
 
+    pub fn request_leftover_rescan(&mut self) {
+        self.step = WizardStep::Leftovers;
+        self.cleanup = None;
+        self.leftover_scanning = true;
+        self.rescan_pending = true;
+        self.confirm_startup = None;
+        self.linked_startup.clear();
+        self.error = None;
+        self.leftovers.clear();
+        self.clear_leftovers();
+    }
+
     pub fn on_leftovers(&mut self, leftovers: Vec<JunkCandidate>, failures: Vec<JunkFailure>) {
         if self.is_force() || !self.has_failures() {
             self.step = WizardStep::Leftovers;
         }
         self.leftover_scanning = false;
         self.leftover_risky_unlocked = false;
+        self.partial.clear();
+        self.set_trees_open(true);
         self.leftover_selected = leftovers
             .iter()
-            .filter(|candidate| candidate.selected_by_default && is_selectable(candidate))
+            .filter(|candidate| {
+                !candidate.requires_review
+                    && !candidate.separate_selection()
+                    && candidate.confidence >= ConfidenceLevel::Good
+                    && candidate.selected_by_default
+                    && self.leftover_is_selectable(candidate)
+            })
             .map(|candidate| candidate.id.clone())
             .collect();
+        if std::mem::take(&mut self.rescan_pending) {
+            self.clear_leftovers();
+        }
         self.leftovers = leftovers;
         self.leftover_failures = failures;
         // A rescan invalidates both the action results and the scope ledger.
@@ -1010,12 +1089,14 @@ impl WizardState {
         if self.cleanup_pending {
             return false;
         }
+        self.confirm_startup = None;
         self.cleanup_pending = true;
         self.did_execute_apps = true;
         true
     }
 
     pub fn on_cleanup_failure(&mut self, message: String) {
+        self.confirm_startup = None;
         self.cleanup_pending = false;
         self.did_execute_apps = true;
         self.error = Some(message);
@@ -1040,6 +1121,12 @@ impl WizardState {
 
         // Attribute deleted leftover bytes to the apps that own each candidate.
         // A shared candidate splits its size evenly so the sum stays accurate.
+        let mut target_sizes = BTreeMap::new();
+        for c in &self.leftovers {
+            if let (Some(pick), Some(root)) = (self.partial.get(&c.id), &c.path) {
+                target_sizes.insert(c.id.as_str(), pick.target_sizes(root));
+            }
+        }
         let mut leftover_bytes: BTreeMap<String, u64> = BTreeMap::new();
         let mut partial: BTreeSet<String> = BTreeSet::new();
         // Scheduled for the next reboot: the bytes are still on disk, so they
@@ -1060,7 +1147,10 @@ impl WizardState {
                 };
                 match result.status {
                     CleanupStatus::Cleaned | CleanupStatus::Recycled => {
-                        let bytes = candidate.size_bytes.unwrap_or(0);
+                        let bytes = match target_sizes.get_mut(candidate.id.as_str()) {
+                            Some(sizes) => sizes.remove(&result.display).unwrap_or_default(),
+                            None => candidate.size_bytes.unwrap_or_default(),
+                        };
                         let owners = candidate.app_ids.len().max(1) as u64;
                         for (index, app_id) in candidate.app_ids.iter().enumerate() {
                             let share = bytes / owners + u64::from((index as u64) < bytes % owners);
@@ -1093,7 +1183,15 @@ impl WizardState {
                 let app = self.apps.iter().find(|app| app.id == result.app_id);
                 let (outcome, reclaimed_bytes) = match result.status {
                     QueueItemStatus::Succeeded | QueueItemStatus::RebootRequired => {
-                        let estimated = app.and_then(|app| app.estimated_size_bytes).unwrap_or(0);
+                        // The footprint includes caches and personal data that can
+                        // survive the uninstall. Count only program bytes here.
+                        let estimated = app
+                            .and_then(|app| {
+                                app.disk_usage
+                                    .map(|usage| usage.program)
+                                    .or(app.estimated_size_bytes)
+                            })
+                            .unwrap_or(0);
                         let leftovers = leftover_bytes
                             .get(&result.app_id)
                             .copied()
@@ -1133,32 +1231,126 @@ impl WizardState {
             .collect()
     }
 
-    pub fn groups(&self) -> Vec<(ConfidenceLevel, Vec<usize>)> {
-        [
-            ConfidenceLevel::VeryGood,
-            ConfidenceLevel::Good,
-            ConfidenceLevel::Questionable,
-            ConfidenceLevel::Bad,
-        ]
-        .into_iter()
-        .filter_map(|level| {
-            let indices: Vec<usize> = self
-                .leftovers
-                .iter()
-                .enumerate()
-                .filter(|(_, candidate)| candidate.confidence == level)
-                .map(|(index, _)| index)
-                .collect();
-            if indices.is_empty() {
-                None
+    pub(crate) fn groups(&self) -> BTreeMap<LeftoverGroup, Vec<usize>> {
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for (index, candidate) in self.leftovers.iter().enumerate() {
+            let group = if candidate.hard_blocked {
+                LeftoverGroup::Blocked
+            } else if candidate.manual_only {
+                LeftoverGroup::Manual
+            } else if !self.registry_cleanup_enabled() && candidate.kind.is_registry() {
+                LeftoverGroup::RegistryOff
+            } else if candidate.registration.is_some() {
+                LeftoverGroup::Registrations
+            } else if candidate.public_launcher {
+                LeftoverGroup::Public
+            } else if candidate.is_backup_folder() {
+                LeftoverGroup::Backups
+            } else if is_risky(candidate) {
+                LeftoverGroup::Risky
+            } else if candidate.requires_review {
+                LeftoverGroup::AppData
+            } else if candidate.confidence == ConfidenceLevel::Questionable {
+                LeftoverGroup::Uncertain
             } else {
-                Some((level, indices))
+                LeftoverGroup::Likely
+            };
+            groups.entry(group).or_default().push(index);
+        }
+        groups
+    }
+
+    pub fn selection_totals(&self) -> (usize, usize, Option<u64>) {
+        let mut total = 0;
+        let mut selected = 0;
+        let mut bytes = Some(0u64);
+        let selected_roots: BTreeSet<_> = self
+            .leftovers
+            .iter()
+            .filter(|c| {
+                c.contents.is_some()
+                    && self.leftover_is_selectable(c)
+                    && self.leftover_selected.contains(&c.id)
+                    && !self.partial.contains_key(&c.id)
+            })
+            .filter_map(|c| c.path.as_deref().map(rbu_core::util::normalize_path_key))
+            .collect();
+        for c in self
+            .leftovers
+            .iter()
+            .filter(|c| self.leftover_is_selectable(c))
+        {
+            if !selected_roots.is_empty()
+                && self.leftover_selected.contains(&c.id)
+                && !self.partial.contains_key(&c.id)
+                && c.path.as_ref().is_some_and(|path| {
+                    path.ancestors()
+                        .skip(1)
+                        .any(|p| selected_roots.contains(&rbu_core::util::normalize_path_key(p)))
+                })
+            {
+                continue;
             }
-        })
-        .collect()
+            let count = c.contents.as_ref().map_or(1, |t| 1 + t.entries.len());
+            total += count;
+            if !self.leftover_selected.contains(&c.id) {
+                continue;
+            }
+            let size = if let Some(pick) = self.partial.get(&c.id) {
+                selected += pick.count();
+                Some(pick.selected_bytes())
+            } else {
+                selected += count;
+                if c.kind.is_registry() {
+                    Some(0)
+                } else {
+                    c.size_bytes
+                }
+            };
+            bytes = bytes.zip(size).map(|(a, b)| a.saturating_add(b));
+        }
+        (selected, total, bytes)
+    }
+
+    pub fn set_trees_open(&mut self, open: bool) {
+        self.trees_open = open;
+        self.tree_generation = self.tree_generation.wrapping_add(1);
+    }
+
+    pub fn toggle_entry(&mut self, id: &str, index: usize) {
+        use rbu_core::junk::{FolderSelection, Mark};
+        let Some(c) = self.leftovers.iter().find(|c| c.id == id) else {
+            return;
+        };
+        let Some(tree) = &c.contents else { return };
+        if self.cleanup_pending
+            || !self.leftover_is_selectable(c)
+            || index >= tree.entries.len()
+            || c.file_count.map(|files| files + tree.subfolders) != Some(tree.entries.len() as u64)
+        {
+            return;
+        }
+        let checked = self.leftover_selected.contains(id);
+        let pick = self
+            .partial
+            .entry(id.to_owned())
+            .or_insert_with(|| FolderSelection::new(tree.clone(), checked));
+        pick.toggle(index);
+        let mark = pick.summary();
+        if mark != Mark::Mixed {
+            self.partial.remove(id);
+        }
+        if mark == Mark::None {
+            self.leftover_selected.remove(id);
+        } else {
+            self.leftover_selected.insert(id.to_owned());
+        }
     }
 
     pub fn toggle_leftover(&mut self, id: &str) {
+        if self.cleanup_pending {
+            return;
+        }
         let selectable = self
             .leftovers
             .iter()
@@ -1167,7 +1359,7 @@ impl WizardState {
         if !selectable {
             return;
         }
-        if self.leftover_selected.contains(id) {
+        if self.partial.remove(id).is_none() && self.leftover_selected.contains(id) {
             self.leftover_selected.remove(id);
         } else {
             self.leftover_selected.insert(id.to_owned());
@@ -1175,7 +1367,12 @@ impl WizardState {
     }
 
     pub fn leftover_is_selectable(&self, candidate: &JunkCandidate) -> bool {
-        is_selectable_with_risky(candidate, self.leftover_risky_unlocked)
+        (self.registry_cleanup_enabled() || !candidate.kind.is_registry())
+            && is_selectable_with_risky(candidate, self.leftover_risky_unlocked)
+    }
+
+    pub fn registry_cleanup_enabled(&self) -> bool {
+        self.is_force() || self.options.backup_registry
     }
 
     pub fn set_leftover_risky_unlocked(&mut self, unlocked: bool) {
@@ -1187,20 +1384,49 @@ impl WizardState {
                 .filter(|candidate| is_risky(candidate))
                 .map(|candidate| candidate.id.clone())
                 .collect();
+            self.partial.retain(|id, _| !risky_ids.contains(id));
             self.leftover_selected.retain(|id| !risky_ids.contains(id));
         }
     }
 
+    /// Leave separately reviewed backups and shared launchers exactly as the user marked them.
+    pub fn select_all_leftovers(&mut self) {
+        let mut selected = BTreeSet::new();
+        for candidate in &self.leftovers {
+            if !self.leftover_is_selectable(candidate) {
+                continue;
+            }
+            if candidate.separate_selection() {
+                if self.leftover_selected.contains(&candidate.id) {
+                    selected.insert(candidate.id.clone());
+                }
+            } else {
+                self.partial.remove(&candidate.id);
+                selected.insert(candidate.id.clone());
+            }
+        }
+        self.partial.retain(|id, _| selected.contains(id));
+        self.leftover_selected = selected;
+    }
+
     pub fn select_safe_leftovers(&mut self) {
+        self.partial.clear();
         self.leftover_selected = self
             .leftovers
             .iter()
-            .filter(|candidate| is_selectable(candidate))
+            .filter(|candidate| {
+                is_selectable(candidate)
+                    && !candidate.separate_selection()
+                    && candidate.confidence >= ConfidenceLevel::Good
+                    && !candidate.requires_review
+                    && (self.registry_cleanup_enabled() || !candidate.kind.is_registry())
+            })
             .map(|candidate| candidate.id.clone())
             .collect();
     }
 
     pub fn clear_leftovers(&mut self) {
+        self.partial.clear();
         self.leftover_selected.clear();
     }
 
@@ -1216,6 +1442,21 @@ impl WizardState {
             .cloned()
             .collect()
     }
+}
+
+/// What the user can do with each item, in display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LeftoverGroup {
+    Registrations,
+    Likely,
+    AppData,
+    Public,
+    Backups,
+    Uncertain,
+    Risky,
+    Manual,
+    RegistryOff,
+    Blocked,
 }
 
 /// Whether a candidate is a bad-rated item that power users may explicitly unlock.
@@ -1300,6 +1541,11 @@ pub fn sample_candidate(
         target: None,
         display: id.into(),
         size_bytes: None,
+        file_count: None,
+        contents: None,
+        requires_review: false,
+        public_launcher: false,
+        registration: None,
         confidence,
         hard_blocked: false,
         reasons: Vec::new(),
@@ -1414,6 +1660,24 @@ mod tests {
         let mut history = UninstallHistory::load(dir.path().join("uninstall-history.json"));
         history.record(entries).unwrap();
         (wizard, dir, history, backup, timestamp)
+    }
+
+    #[test]
+    fn startup_review_keeps_worker_ownership_until_rescan() {
+        let mut wizard = WizardState::default();
+        wizard.open_startup_review("Demo".into());
+        assert!(wizard.open && wizard.leftover_selected.is_empty());
+        wizard.confirm_startup = Some("demo-task".into());
+        wizard.cleanup_pending = true;
+        wizard.close();
+        assert!(wizard.open);
+        wizard.cleanup_pending = false;
+        wizard.request_leftover_rescan();
+        wizard.on_leftovers(vec![], vec![]);
+        assert_eq!(wizard.startup_review.as_deref(), Some("Demo"));
+        assert!(!wizard.leftover_scanning && wizard.leftover_selected.is_empty());
+        wizard.close();
+        assert!(!wizard.open);
     }
 
     #[test]
@@ -1753,6 +2017,52 @@ mod tests {
     }
 
     #[test]
+    fn startup_select_all_preserves_separately_reviewed_items() {
+        let mut wizard = WizardState::default();
+        wizard.open_startup_review("Demo".into());
+        let mut data = sample_candidate(
+            "normal",
+            JunkKind::AppDataDirectory,
+            ConfidenceLevel::Good,
+            false,
+        );
+        data.requires_review = true;
+        let mut backup = data.clone();
+        backup.id = "backup".into();
+        backup.path = Some(r"C:\Local\.Demo.backups".into());
+        let mut shared = data.clone();
+        shared.id = "shared".into();
+        shared.public_launcher = true;
+        wizard.on_leftovers(vec![data, backup, shared], vec![]);
+        assert!(wizard.leftover_selected.is_empty());
+        wizard.select_all_leftovers();
+        assert_eq!(wizard.leftover_selected.len(), 1);
+        assert!(wizard.leftover_selected.contains("normal"));
+        wizard.toggle_leftover("backup");
+        wizard.select_all_leftovers();
+        assert!(wizard.leftover_selected.contains("backup"));
+        assert!(!wizard.leftover_selected.contains("shared"));
+    }
+
+    #[test]
+    fn personal_data_requires_individual_selection() {
+        let mut wizard = WizardState::default();
+        wizard.open(vec![app("a")]);
+        let mut data = sample_candidate(
+            "data",
+            JunkKind::AppDataDirectory,
+            ConfidenceLevel::Good,
+            false,
+        );
+        data.requires_review = true;
+        wizard.on_leftovers(vec![data], Vec::new());
+        wizard.select_safe_leftovers();
+        assert!(wizard.cleanup_candidates(true).is_empty());
+        wizard.toggle_leftover("data");
+        assert_eq!(wizard.cleanup_candidates(true).len(), 1);
+    }
+
+    #[test]
     fn backup_off_keeps_registry_candidates() {
         let mut wizard = WizardState::default();
         wizard.open(vec![app("a")]);
@@ -1776,6 +2086,39 @@ mod tests {
         wizard.select_safe_leftovers();
         assert_eq!(wizard.cleanup_candidates(false).len(), 1);
         assert_eq!(wizard.cleanup_candidates(true).len(), 2);
+    }
+
+    #[test]
+    fn disabled_registry_cleanup_excludes_keys_from_all_selection_paths() {
+        let mut wizard = WizardState::default();
+        wizard.open(vec![app("a")]);
+        wizard.options.backup_registry = false;
+        let file = sample_candidate(
+            "file",
+            JunkKind::InstallDirectory,
+            ConfidenceLevel::Good,
+            false,
+        );
+        let key = sample_candidate(
+            "reg",
+            JunkKind::UninstallRegistryKey,
+            ConfidenceLevel::Good,
+            false,
+        );
+        wizard.on_leftovers(vec![file, key.clone()], vec![]);
+        assert_eq!(wizard.leftover_selected.len(), 1);
+        assert!(wizard.leftover_selected.contains("file"));
+        assert!(!wizard.leftover_is_selectable(&key));
+        wizard.clear_leftovers();
+        wizard.select_safe_leftovers();
+        wizard.set_leftover_risky_unlocked(true);
+        wizard.toggle_leftover("reg");
+        assert!(!wizard.leftover_selected.contains("reg"));
+        assert_eq!(wizard.cleanup_candidates(true).len(), 1);
+        wizard.set_mode(UninstallMode::Force);
+        wizard.select_safe_leftovers();
+        assert!(wizard.leftover_selected.contains("reg"));
+        assert_eq!(wizard.cleanup_candidates(false).len(), 2);
     }
 
     #[test]
@@ -1998,6 +2341,55 @@ mod tests {
         });
         wizard.close();
         assert_eq!(wizard.take_history().len(), 1, "a new run records again");
+    }
+
+    #[test]
+    fn history_counts_only_successful_checked_branches() {
+        use rbu_core::safety::{FolderPreview, PreviewEntry};
+        let mut installed = app("app");
+        installed.estimated_size_bytes = Some(1000);
+        let mut w = WizardState::default();
+        w.open(vec![installed]);
+        w.results = vec![result("app", QueueItemStatus::Succeeded)];
+        let mut c = locked_candidate(r"C:\Example\App");
+        c.file_count = Some(4);
+        c.size_bytes = Some(100);
+        c.contents = Some(
+            FolderPreview {
+                subfolders: 0,
+                entries: (1..=4)
+                    .map(|i| PreviewEntry {
+                        name: format!("{i}.txt"),
+                        depth: 0,
+                        modified: None,
+                        bytes: Some(i * 10),
+                    })
+                    .collect(),
+            }
+            .into(),
+        );
+        let root = c.path.clone().unwrap();
+        w.on_leftovers(vec![c], Vec::new());
+        w.select_all_leftovers();
+        w.toggle_entry("junk:locked", 3);
+        w.on_cleanup(CleanupReport {
+            results: (1..=3)
+                .map(|i| CleanupResult {
+                    candidate_id: "junk:locked".into(),
+                    kind: JunkKind::InstallDirectory,
+                    display: root.join(format!("{i}.txt")).display().to_string(),
+                    status: if i == 3 {
+                        CleanupStatus::Failed
+                    } else {
+                        CleanupStatus::Recycled
+                    },
+                    message: String::new(),
+                })
+                .collect(),
+            ..Default::default()
+        });
+        w.close();
+        assert_eq!(w.take_history()[0].reclaimed_bytes, 1030);
     }
 
     #[test]
@@ -2912,11 +3304,11 @@ mod tests {
                 QueueItemStatus::Succeeded,
             ),
         });
-        assert!(wizard.active_running_apps.contains("alpha"));
-        assert!(!wizard.active_running_apps.contains("beta"));
+        assert!(wizard.active_running_apps.contains_key("alpha"));
+        assert!(!wizard.active_running_apps.contains_key("beta"));
         assert!(
             !wizard.can_terminate_app("alpha"),
-            "alpha's earlier Terminate Hung request stays consumed until it finishes"
+            "alpha's earlier End process request stays consumed until it finishes"
         );
 
         wizard.apply_event(QueueEvent::AppRetrying {

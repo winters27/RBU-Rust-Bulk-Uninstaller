@@ -4,7 +4,9 @@ mod generic;
 mod paths;
 mod registry;
 mod score;
+pub(crate) use score::inspect_directory_tree;
 mod shared;
+pub(crate) use paths::shared_data_name;
 
 use std::path::{Path, PathBuf};
 
@@ -54,6 +56,22 @@ pub enum RegistryRole {
     Other,
 }
 
+/// A bounded, read-only snapshot of names in traversal order. The root itself is excluded.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FolderPreview {
+    pub subfolders: u64,
+    pub entries: Vec<PreviewEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewEntry {
+    pub modified: Option<std::time::SystemTime>,
+    pub depth: usize,
+    pub name: String,
+    /// None denotes a directory.
+    pub bytes: Option<u64>,
+}
+
 /// An owned reference used by reports and revalidation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CandidateRef {
@@ -92,7 +110,7 @@ impl SafetyAssessment {
         if self.level > level {
             self.level = level;
         }
-        self.reasons.push(reason.into());
+        self.reasons.insert(0, reason.into());
     }
 }
 
@@ -119,8 +137,21 @@ impl<'a> SafetyEngine<'a> {
         candidate: &Path,
         role: &PathRole,
     ) -> SafetyAssessment {
+        self.assess_with_preview(app, candidate, role, None)
+    }
+
+    pub(crate) fn assess_with_preview(
+        &self,
+        app: &AppEntry,
+        candidate: &Path,
+        role: &PathRole,
+        preview: Option<&mut FolderPreview>,
+    ) -> SafetyAssessment {
         let (normalized, key) = {
             let _span = tracing::info_span!("cheap_pre_filters").entered();
+            if self.fs.is_reparse_point(candidate) {
+                return SafetyAssessment::blocked("candidate is a symlink or junction");
+            }
             let normalized = self.normalize(candidate);
             let key = crate::util::normalize_path_key(&normalized);
 
@@ -145,7 +176,7 @@ impl<'a> SafetyEngine<'a> {
         let _inspect_span = tracing::info_span!("directory_content_inspection").entered();
         let mut assessment = score::score_path_with_key(app, &normalized, &key, role);
         let cap = if self.fs.is_dir(&normalized) {
-            match score::inspect_directory_tree(self.fs, &normalized, role) {
+            match score::inspect_directory_tree(self.fs, &normalized, role, preview) {
                 Ok(inspection) => {
                     if let Some(reason) = inspection.block_reason() {
                         return SafetyAssessment::blocked(reason);
@@ -153,12 +184,24 @@ impl<'a> SafetyEngine<'a> {
                     // Reuse the counts from this single bounded walk; the junk
                     // scanner would otherwise repeat the whole traversal.
                     assessment.stats = inspection.stats;
-                    inspection.content_cap()
+                    let exact_data_match = matches!(role, PathRole::AppDataDirectory)
+                        && normalized
+                            .file_name()
+                            .and_then(|leaf| leaf.to_str())
+                            .is_some_and(|leaf| {
+                                !leaf.is_empty()
+                                    && leaf.to_lowercase() == app.display_name.to_lowercase()
+                            });
+                    inspection.content_cap(exact_data_match)
                 }
-                Err(_) => None,
+                Err(_) => {
+                    return SafetyAssessment::blocked(
+                        "RBU could not read this folder to check its contents.",
+                    )
+                }
             }
         } else {
-            score::content_risk(self.fs, &normalized, role)
+            score::file_risk(&normalized, role)
         };
         if let Some((level, reason)) = cap {
             assessment.cap(level, reason);
@@ -204,7 +247,7 @@ impl<'a> SafetyEngine<'a> {
             return SafetyAssessment::blocked(reason);
         }
         assessment.stats = inspection.stats;
-        if let Some((level, reason)) = inspection.content_cap() {
+        if let Some((level, reason)) = inspection.content_cap(false) {
             assessment.cap(level, reason);
         }
         if assessment.reasons.is_empty() {
@@ -220,7 +263,7 @@ impl<'a> SafetyEngine<'a> {
         &self,
         path: &Path,
     ) -> std::io::Result<score::TreeInspection> {
-        score::inspect_directory_tree(self.fs, path, &PathRole::Other)
+        score::inspect_directory_tree(self.fs, path, &PathRole::Other, None)
     }
 
     /// Assess a path that no installed app claims, using manual-review scoring.

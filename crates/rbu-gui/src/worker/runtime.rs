@@ -142,6 +142,7 @@ impl GuiRuntime {
         // The engine only consults it when the caller opted in, so a default
         // run still never touches the reboot path.
         .with_reboot_deleter(deleter)
+        .with_task_folders(Arc::new(rbu_win32::startup::Win32TaskFolders))
     }
 
     pub fn backup_root(&self) -> Option<PathBuf> {
@@ -208,7 +209,8 @@ fn build_discovery_engine(
         Box::new(EaAppProvider::new(registry.clone())),
         Box::new(UbisoftAppProvider::new(registry.clone())),
     ];
-    let orphan = OrphanScanner::new_with_custom_dirs(fs.clone(), paths, custom_folders.to_vec());
+    let orphan = OrphanScanner::new_with_custom_dirs(fs.clone(), paths, custom_folders.to_vec())
+        .with_services(registry.clone());
     let signatures = SignatureVerification::new(fs.clone(), signature_verifier.clone());
     let heuristics = InstallerHeuristics::new(fs.clone());
     DiscoveryEngine::new(
