@@ -6,7 +6,7 @@
 ; Build with scripts/build-installer.ps1, or pass the defines to ISCC directly.
 
 #ifndef AppVersion
-  #define AppVersion "0.6.2"
+  #define AppVersion "0.6.3"
 #endif
 #ifndef Arch
   #define Arch "x64"
@@ -22,14 +22,15 @@
 #endif
 
 [Setup]
-AppId={{7E2A9C4B-3F6D-4A18-9B57-2D8E6F1C0A93}
-AppName=RBU - Rust Bulk Uninstaller
+AppId={{461164CA-041C-427C-909C-8F6706A55383}
+AppName=RBU - Rust Bulk Uninstaller (winters27)
+UninstallDisplayName=RBU - Rust Bulk Uninstaller (winters27)
 AppVersion={#AppVersion}
-AppPublisher=RBU contributors
-AppPublisherURL=https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller
-AppSupportURL=https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller
-AppUpdatesURL=https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller
-DefaultDirName={autopf}\RBU
+AppPublisher=winters27 and RBU contributors
+AppPublisherURL=https://github.com/winters27/RBU-Rust-Bulk-Uninstaller
+AppSupportURL=https://github.com/winters27/RBU-Rust-Bulk-Uninstaller
+AppUpdatesURL=https://github.com/winters27/RBU-Rust-Bulk-Uninstaller
+DefaultDirName={autopf}\RBU (winters27)
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog commandline
@@ -63,11 +64,11 @@ Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 [Tasks]
 Name: "startmenuicon"; Description: "Create a &Start Menu shortcut"; GroupDescription: "Shortcuts:"
 Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
-Name: "addtopath"; Description: "Add the rbu CLI to &PATH"; GroupDescription: "Command line:"
+Name: "addtopath"; Description: "Add the rbu CLI to &PATH"; GroupDescription: "Command line:"; Flags: unchecked
 
 [Icons]
-Name: "{autoprograms}\RBU - Rust Bulk Uninstaller"; Filename: "{app}\rbu-gui.exe"; Tasks: startmenuicon
-Name: "{autodesktop}\RBU - Rust Bulk Uninstaller"; Filename: "{app}\rbu-gui.exe"; Tasks: desktopicon
+Name: "{autoprograms}\RBU - Rust Bulk Uninstaller (winters27)"; Filename: "{app}\rbu-gui.exe"; Tasks: startmenuicon
+Name: "{autodesktop}\RBU - Rust Bulk Uninstaller (winters27)"; Filename: "{app}\rbu-gui.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\rbu-gui.exe"; Description: "Launch RBU"; Flags: nowait postinstall skipifsilent
@@ -439,7 +440,7 @@ begin
   if (not PurgeData) and (not UninstallSilent) then
   begin
     if MsgBox(
-      'Also remove RBU saved user data?' + #13#10#13#10 +
+      'Also remove saved data shared with other RBU builds?' + #13#10#13#10 +
       'This removes configuration, notes, tags, hidden and protected lists, ' +
       'uninstall history, logs, and .reg backups.' + #13#10#13#10 +
       'Choose No to keep this data for a future reinstall.',

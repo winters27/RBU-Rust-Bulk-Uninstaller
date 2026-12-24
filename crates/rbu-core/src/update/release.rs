@@ -12,10 +12,10 @@ use super::assets::ReleaseAsset;
 
 /// Endpoint that returns the newest published release.
 pub const RELEASE_API_URL: &str =
-    "https://api.github.com/repos/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/latest";
+    "https://api.github.com/repos/winters27/RBU-Rust-Bulk-Uninstaller/releases/latest";
 
 /// Prefix every release page URL must carry.
-pub const RELEASES_URL: &str = "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/";
+pub const RELEASES_URL: &str = "https://github.com/winters27/RBU-Rust-Bulk-Uninstaller/releases/";
 
 /// A strictly numeric `major.minor.patch` version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -130,7 +130,7 @@ mod tests {
             "assets": [
                 {
                     "name": "rbu-0.4.0-x86_64-setup.exe",
-                    "browser_download_url": "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/download/v0.4.0/rbu-0.4.0-x86_64-setup.exe"
+                    "browser_download_url": "https://github.com/winters27/RBU-Rust-Bulk-Uninstaller/releases/download/v0.4.0/rbu-0.4.0-x86_64-setup.exe"
                 }
             ],
         })
@@ -138,7 +138,7 @@ mod tests {
     }
 
     const RELEASE_URL: &str =
-        "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/tag/v0.3.0";
+        "https://github.com/winters27/RBU-Rust-Bulk-Uninstaller/releases/tag/v0.3.0";
 
     #[test]
     fn parses_versions_with_and_without_prefix() {
@@ -227,9 +227,10 @@ mod tests {
         let current = version("0.2.1");
         for url in [
             "https://example.com/releases/tag/v0.3.0",
-            "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases-evil/tag/v0.3.0",
-            "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/tag/v0.3.0\n",
-            "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/tag/v0.3.0 extra",
+            "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/tag/v0.3.0",
+            "https://github.com/winters27/RBU-Rust-Bulk-Uninstaller/releases-evil/tag/v0.3.0",
+            "https://github.com/winters27/RBU-Rust-Bulk-Uninstaller/releases/tag/v0.3.0\n",
+            "https://github.com/winters27/RBU-Rust-Bulk-Uninstaller/releases/tag/v0.3.0 extra",
         ] {
             let json = release_json("v0.3.0", url, false, false);
             assert!(
@@ -252,7 +253,7 @@ mod tests {
     fn accepts_only_the_public_releases_url() {
         assert!(valid_release_url(RELEASE_URL));
         assert!(!valid_release_url(
-            "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller"
+            "https://github.com/winters27/RBU-Rust-Bulk-Uninstaller"
         ));
     }
 }
