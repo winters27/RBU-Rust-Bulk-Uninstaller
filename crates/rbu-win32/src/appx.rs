@@ -78,6 +78,32 @@ fn appx_error(error: windows::core::Error) -> ProviderError {
     ProviderError::new("appx", error.message())
 }
 
+fn package_logo(root: &std::path::Path, scheme: &str, path: &str) -> Option<String> {
+    use std::path::{Component, Prefix};
+
+    let path = path.strip_prefix('/').unwrap_or(path).replace('/', "\\");
+    let path = PathBuf::from(path);
+    let logo = match scheme {
+        // Windows resolves sparse packages and language/scale resources outside InstalledLocation.
+        "file" => path,
+        "ms-appx" if path.components().all(|c| matches!(c, Component::Normal(_))) => {
+            root.join(path)
+        }
+        _ => return None,
+    };
+    let mut parts = logo.components();
+    if !matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+        || parts.next() != Some(Component::RootDir)
+        || !parts.all(
+            |c| matches!(c, Component::Normal(n) if !n.to_string_lossy().contains([':', '\0'])),
+        )
+        || !logo.extension()?.eq_ignore_ascii_case("png")
+    {
+        return None;
+    }
+    Some(logo.to_str()?.to_owned())
+}
+
 fn package_info(package: &Package, include_frameworks: bool) -> Option<AppxPackageInfo> {
     let is_resource_package = package.IsResourcePackage().unwrap_or(false);
     if is_resource_package {
@@ -139,7 +165,25 @@ fn package_info(package: &Package, include_frameworks: bool) -> Option<AppxPacka
         .and_then(|folder| folder.Path().ok())
         .map(|path| PathBuf::from(path.to_string()));
 
+    let install_date = package
+        .InstalledDate()
+        .ok()
+        .and_then(|stamp| crate::local_install_date(stamp.UniversalTime));
+    let display_icon = install_location.as_ref().and_then(|root| {
+        let logo = package.Logo().ok()?;
+        let scheme = logo.SchemeName().ok()?.to_string();
+        if !logo.Host().ok()?.is_empty() {
+            return None;
+        }
+        let path = windows::Foundation::Uri::UnescapeComponent(&logo.Path().ok()?)
+            .ok()?
+            .to_string();
+        package_logo(root, &scheme, &path)
+    });
+
     Some(AppxPackageInfo {
+        install_date,
+        display_icon,
         full_name,
         family_name,
         name,
@@ -164,5 +208,34 @@ fn map_architecture(architecture: ProcessorArchitecture) -> Architecture {
         ProcessorArchitecture::X86 => Architecture::X86,
         ProcessorArchitecture::Arm64 => Architecture::Arm64,
         _ => Architecture::Neutral,
+    }
+}
+
+#[cfg(test)]
+mod logo_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_resolved_local_assets_and_rejects_network_and_traversal() {
+        let root = std::path::Path::new(r"C:\Packages\App");
+        assert_eq!(
+            package_logo(root, "file", "/C:/Apps/Name Here/logo.png").as_deref(),
+            Some(r"C:\Apps\Name Here\logo.png")
+        );
+        assert_eq!(
+            package_logo(root, "ms-appx", "/Assets/logo.png").as_deref(),
+            Some(r"C:\Packages\App\Assets\logo.png")
+        );
+        for path in [
+            "//server/share/icon.png",
+            "/C:/file.png:bad.png",
+            "/C:/a/../x.png",
+            "C:relative.png",
+            "/C:/exe.dll",
+        ] {
+            assert!(package_logo(root, "file", path).is_none(), "{path}");
+        }
+        assert!(package_logo(root, "ms-appx", "/../file.png").is_none());
+        assert!(package_logo(root, "https", "/logo.png").is_none());
     }
 }

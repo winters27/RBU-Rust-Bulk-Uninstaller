@@ -56,6 +56,33 @@ impl Win32Registry {
 }
 
 impl RegistryReader for Win32Registry {
+    fn last_write_date(&self, key: &RegistryKey) -> Option<time::Date> {
+        let handle = open_key(key).ok()?;
+        let mut stamp = windows::Win32::Foundation::FILETIME::default();
+        // SAFETY: handle stays open and stamp is writable for the call.
+        unsafe {
+            windows::Win32::System::Registry::RegQueryInfoKeyW(
+                handle.0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&mut stamp),
+            )
+            .ok()
+            .ok()?;
+        }
+        crate::local_install_date(
+            (i64::from(stamp.dwHighDateTime) << 32) | i64::from(stamp.dwLowDateTime),
+        )
+    }
+
     fn subkeys(&self, key: &RegistryKey) -> Result<Vec<String>, RegistryError> {
         let hkey = open_key(key)?;
         let mut names = Vec::new();
@@ -250,16 +277,46 @@ impl RegistryWriter for Win32RegistryWriter {
             return Err(registry_error(result));
         }
         drop(target);
+        delete_leaf(key, parent_path, leaf)
+    }
 
-        let parent = RegistryKey::new(key.hive, key.view, parent_path);
-        let parent = open_key_with_access(&parent, delete_key_parent_access())?;
+    fn delete_empty_key(&self, key: &RegistryKey) -> Result<(), RegistryError> {
+        let (parent, leaf) =
+            split_key_path(&key.path).ok_or_else(|| RegistryError::new(-1, "Invalid key"))?;
+        let reader = Win32Registry::new();
+        let parent = open_key_with_access(
+            &RegistryKey::new(key.hive, key.view, parent),
+            delete_key_parent_access(),
+        )?;
         let leaf = to_wide(leaf);
-        // SAFETY: `parent` is an open ancestor handle, `leaf` is a
-        // null-terminated direct child name, and the explicit view is passed so
-        // 32/64-bit redirection matches the handle used above. `RegDeleteKeyExW`
-        // opens that child itself with DELETE, so the parent handle's rights do
-        // not take part in the deletion.
-        let result = unsafe {
+        let handle = open_key(key)?;
+        let (mut children, mut values) = (0, 0);
+        // SAFETY: both out parameters belong to this call. Query both counts
+        // on the same live handle, including the unnamed default value.
+        let status = unsafe {
+            windows::Win32::System::Registry::RegQueryInfoKeyW(
+                handle.0,
+                None,
+                None,
+                None,
+                Some(&mut children),
+                None,
+                None,
+                Some(&mut values),
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(registry_error(status));
+        }
+        if children != 0 || values != 0 {
+            return Err(RegistryError::new(-1, "Registry key is no longer empty"));
+        }
+        // SAFETY: only the reviewed direct child is addressed. No recursion.
+        let status = unsafe {
             RegDeleteKeyExW(
                 parent.0,
                 PCWSTR(leaf.as_ptr()),
@@ -267,11 +324,71 @@ impl RegistryWriter for Win32RegistryWriter {
                 None,
             )
         };
-        if result != ERROR_SUCCESS {
-            return Err(registry_error(result));
+        if status != ERROR_SUCCESS {
+            return Err(registry_error(status));
+        }
+        drop(handle);
+        if reader.key_exists(key)? {
+            return Err(RegistryError::new(-1, "Registry key is still present"));
         }
         Ok(())
     }
+
+    fn delete_matching_value(
+        &self,
+        key: &RegistryKey,
+        value: &RegistryValue,
+    ) -> Result<(), RegistryError> {
+        let expected = value
+            .as_str()
+            .ok_or_else(|| RegistryError::new(-1, "Expected a string"))?;
+        let handle = open_key_with_access(key, KEY_QUERY_VALUE | KEY_SET_VALUE)?;
+        let raw = read_raw_value_from(handle.0, &value.name)?
+            .ok_or_else(|| RegistryError::new(-1, "Value is gone"))?;
+        if raw.kind != REG_SZ
+            || raw.bytes
+                != expected
+                    .encode_utf16()
+                    .chain([0])
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>()
+        {
+            return Err(RegistryError::new(-1, "Registration changed"));
+        }
+        let name = to_wide(&value.name);
+        // SAFETY: the exact value was checked on this handle. The name stays live.
+        let result = unsafe { RegDeleteValueW(handle.0, PCWSTR(name.as_ptr())) };
+        if result != ERROR_SUCCESS {
+            return Err(registry_error(result));
+        }
+        if read_raw_value_from(handle.0, &value.name)?.is_some() {
+            return Err(RegistryError::new(-1, "Registry value is still present"));
+        }
+        Ok(())
+    }
+}
+
+fn delete_leaf(key: &RegistryKey, parent_path: &str, leaf: &str) -> Result<(), RegistryError> {
+    let parent = RegistryKey::new(key.hive, key.view, parent_path);
+    let parent = open_key_with_access(&parent, delete_key_parent_access())?;
+    let leaf = to_wide(leaf);
+    // SAFETY: `parent` is an open ancestor handle, `leaf` is a
+    // null-terminated direct child name, and the explicit view is passed so
+    // 32/64-bit redirection matches the handle used above. `RegDeleteKeyExW`
+    // opens that child itself with DELETE, so the parent handle's rights do
+    // not take part in the deletion.
+    let result = unsafe {
+        RegDeleteKeyExW(
+            parent.0,
+            PCWSTR(leaf.as_ptr()),
+            view_flags(key.view).0,
+            None,
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return Err(registry_error(result));
+    }
+    Ok(())
 }
 
 fn split_key_path(path: &str) -> Option<(&str, &str)> {
@@ -422,7 +539,10 @@ pub(crate) fn delete_raw_value(
     Ok(())
 }
 
-fn decode_value_slice(kind: REG_VALUE_TYPE, bytes: &[u8]) -> (RegistryValueKind, RegistryData) {
+pub(crate) fn decode_value_slice(
+    kind: REG_VALUE_TYPE,
+    bytes: &[u8],
+) -> (RegistryValueKind, RegistryData) {
     match kind {
         REG_SZ => (
             RegistryValueKind::String,

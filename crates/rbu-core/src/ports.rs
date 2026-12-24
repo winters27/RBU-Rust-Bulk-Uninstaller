@@ -96,6 +96,10 @@ impl RegistryValue {
 /// Read-only registry access. The Windows implementation expands
 /// `REG_EXPAND_SZ` values and strips trailing NUL characters.
 pub trait RegistryReader: Send + Sync {
+    fn last_write_date(&self, _key: &RegistryKey) -> Option<time::Date> {
+        None
+    }
+
     fn subkeys(&self, key: &RegistryKey) -> Result<Vec<String>, RegistryError>;
     fn values(&self, key: &RegistryKey) -> Result<Vec<RegistryValue>, RegistryError>;
 
@@ -122,6 +126,18 @@ pub trait RegistryReader: Send + Sync {
 /// Destructive registry access. Only the cleanup engine may call this.
 pub trait RegistryWriter: Send + Sync {
     fn delete_tree(&self, key: &RegistryKey) -> Result<(), RegistryError>;
+
+    fn delete_empty_key(&self, _key: &RegistryKey) -> Result<(), RegistryError> {
+        Err(RegistryError::new(-1, "Empty key removal is unavailable"))
+    }
+
+    fn delete_matching_value(
+        &self,
+        _key: &RegistryKey,
+        _value: &RegistryValue,
+    ) -> Result<(), RegistryError> {
+        Err(RegistryError::new(-1, "Value removal is unavailable"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -154,6 +170,10 @@ impl RegistryError {
 
 /// Minimal filesystem seam used by every provider and the orphan scanner.
 pub trait FileSystem: Send + Sync {
+    fn created_date(&self, _path: &Path) -> Option<time::Date> {
+        None
+    }
+
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntryInfo>>;
     fn read_to_string(&self, path: &Path) -> io::Result<String>;
     /// Read at most `limit` bytes from the start of a file. Used for bounded
@@ -166,6 +186,9 @@ pub trait FileSystem: Send + Sync {
     }
     fn is_dir(&self, path: &Path) -> bool;
     fn file_size(&self, path: &Path) -> Option<u64>;
+    fn modified(&self, _path: &Path) -> Option<std::time::SystemTime> {
+        None
+    }
 
     /// True for symlinks, junctions and other reparse points. Safety checks
     /// must never descend through them.
@@ -193,6 +216,7 @@ pub trait FileSystem: Send + Sync {
                     0
                 };
                 DirEntryMeta {
+                    modified: self.modified(&entry.path),
                     path: entry.path,
                     is_dir: entry.is_dir,
                     is_file: entry.is_file,
@@ -213,6 +237,7 @@ pub struct DirEntryInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntryMeta {
+    pub modified: Option<std::time::SystemTime>,
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_file: bool,
@@ -224,6 +249,16 @@ pub struct DirEntryMeta {
 pub struct RealFileSystem;
 
 impl FileSystem for RealFileSystem {
+    fn created_date(&self, path: &Path) -> Option<time::Date> {
+        let timestamp = std::fs::symlink_metadata(path).ok()?.created().ok()?;
+        if timestamp <= std::time::UNIX_EPOCH || timestamp > std::time::SystemTime::now() {
+            return None;
+        }
+        let instant = time::OffsetDateTime::from(timestamp);
+        let offset = time::UtcOffset::local_offset_at(instant).unwrap_or(time::UtcOffset::UTC);
+        Some(instant.to_offset(offset).date())
+    }
+
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntryInfo>> {
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(path)? {
@@ -260,6 +295,10 @@ impl FileSystem for RealFileSystem {
 
     fn is_dir(&self, path: &Path) -> bool {
         path.is_dir()
+    }
+
+    fn modified(&self, path: &Path) -> Option<std::time::SystemTime> {
+        std::fs::symlink_metadata(path).ok()?.modified().ok()
     }
 
     fn file_size(&self, path: &Path) -> Option<u64> {
@@ -306,6 +345,7 @@ impl FileSystem for RealFileSystem {
             let (is_reparse_point, file_size) = (meta.file_type().is_symlink(), meta.len());
 
             entries.push(DirEntryMeta {
+                modified: meta.modified().ok(),
                 path: entry.path(),
                 is_dir: meta.is_dir(),
                 is_file: meta.is_file(),
@@ -523,6 +563,7 @@ pub struct MsiProduct {
     pub version: Option<String>,
     pub install_location: Option<PathBuf>,
     pub install_date: Option<time::Date>,
+    pub display_icon: Option<String>,
     pub is_system_component: bool,
 }
 
@@ -541,6 +582,8 @@ pub struct AppxPackageInfo {
     pub version: String,
     pub architecture: Architecture,
     pub install_location: Option<PathBuf>,
+    pub install_date: Option<time::Date>,
+    pub display_icon: Option<String>,
     pub is_framework: bool,
     pub is_resource_package: bool,
     pub is_bundle: bool,

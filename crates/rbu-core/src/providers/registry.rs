@@ -75,7 +75,14 @@ impl AppProvider for RegistryAppProvider {
                     .filter_map(|subkey| {
                         let key = root.child(subkey);
                         match self.registry.values(&key) {
-                            Ok(values) => entry_from_values(&key, &values, hive_tag, view_tag),
+                            Ok(values) => {
+                                let mut app = entry_from_values(&key, &values, hive_tag, view_tag)?;
+                                if app.install_date.is_none() {
+                                    app.install_date = self.registry.last_write_date(&key);
+                                    app.install_date_estimated = app.install_date.is_some();
+                                }
+                                Some(app)
+                            }
                             Err(error) if error.is_access_denied() => {
                                 tracing::debug!(path = %key.path, "skipping access-denied uninstall key");
                                 None
@@ -106,10 +113,23 @@ fn entry_from_values(
     view_tag: &str,
 ) -> Option<AppEntry> {
     let display_name = string_value(values, "DisplayName")?;
-    let install_date =
-        string_value(values, "InstallDate").and_then(|date| parse_install_date(&date));
+    let install_date = values
+        .iter()
+        .find(|v| v.name.eq_ignore_ascii_case("InstallDate"))
+        .and_then(|v| {
+            v.as_str()
+                .and_then(parse_install_date)
+                .or_else(|| parse_install_date(&v.as_u64()?.to_string()))
+        });
     let install_location = string_value(values, "InstallLocation")
-        .map(|location| expand_env_vars(&location))
+        .map(|location| {
+            let path = location.trim();
+            let path = path
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(path);
+            expand_env_vars(path)
+        })
         .filter(|location| !location.is_empty())
         .map(PathBuf::from);
     let estimated_size_bytes = values
@@ -224,6 +244,20 @@ mod tests {
     }
 
     #[test]
+    fn numeric_install_date_is_a_calendar_date() {
+        let registry = MockRegistry::new().with_key(
+            root().child("app"),
+            vec![
+                value("DisplayName", "App"),
+                dword_value("InstallDate", 20240229),
+            ],
+        );
+        let apps = provider(registry).discover().unwrap();
+        assert_eq!(apps[0].install_date, parse_install_date("20240229"));
+        assert!(!apps[0].install_date_estimated);
+    }
+
+    #[test]
     fn maps_typical_entry() {
         let app_key = root().child("{11111111-2222-3333-4444-555555555555}");
         let registry = MockRegistry::new().with_key(
@@ -264,6 +298,22 @@ mod tests {
             Some(r"C:\Program Files\Demo\icon.exe,0")
         );
         assert!(app.id.starts_with("reg:"));
+    }
+
+    #[test]
+    fn strips_install_location_quotes_before_filesystem_checks() {
+        let registry = MockRegistry::new().with_key(
+            root().child("Widget"),
+            vec![
+                value("DisplayName", "Widget"),
+                value("InstallLocation", r#""C:\Program Files\Widget""#),
+            ],
+        );
+        let apps = provider(registry).discover().unwrap();
+        assert_eq!(
+            apps[0].install_location,
+            Some(PathBuf::from(r"C:\Program Files\Widget"))
+        );
     }
 
     #[test]

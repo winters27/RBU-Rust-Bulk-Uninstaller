@@ -58,11 +58,21 @@ pub fn run() -> eframe::Result {
         .and_then(state::settings::WindowPlacement::sanitized);
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/rbu-256.png"))
         .expect("bundled app icon is valid PNG");
-    let size = window.map_or([1280.0, 800.0], |window| [window.width, window.height]);
+    let size = window.map_or_else(
+        || {
+            rbu_win32::monitor::primary_work_area().map_or([1280.0, 800.0], |area| {
+                let rect = area.in_points(rbu_win32::monitor::scale_for_rect(area).unwrap_or(1.0));
+                [
+                    (rect.width() as f32).clamp(960.0, 1280.0),
+                    (rect.height() as f32).clamp(600.0, 800.0),
+                ]
+            })
+        },
+        |window| [window.width, window.height],
+    );
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size(size)
         .with_min_inner_size([960.0, 600.0])
-        .with_maximized(window.is_some_and(|window| window.maximized))
         .with_decorations(false)
         .with_icon(icon);
     if let Some(window) = window {

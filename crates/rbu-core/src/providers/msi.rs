@@ -41,6 +41,7 @@ fn product_to_entry(product: MsiProduct) -> Option<AppEntry> {
     app.publisher = product.publisher;
     app.version = product.version;
     app.install_date = product.install_date;
+    app.provider_icon = product.display_icon;
     app.install_location = product.install_location;
     app.uninstall_string = Some(format!("msiexec.exe /x {code}"));
     app.quiet_uninstall_string = Some(format!("msiexec.exe /x {code} /qn /norestart"));
@@ -85,6 +86,7 @@ mod tests {
                 version: Some("1.2.3".into()),
                 install_location: Some(PathBuf::from(r"C:\Program Files\Demo")),
                 install_date: parse_install_date("2024-01-31"),
+                display_icon: Some(r"C:\Windows\Installer\Demo\demo.ico".into()),
                 is_system_component: false,
             }
         }
@@ -98,8 +100,13 @@ mod tests {
         let app = &apps[0];
         assert_eq!(app.id, "msi:{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}");
         assert_eq!(app.display_name, "Demo MSI");
+        assert_eq!(
+            app.provider_icon.as_deref(),
+            Some(r"C:\Windows\Installer\Demo\demo.ico")
+        );
         assert_eq!(app.publisher.as_deref(), Some("Demo Corp"));
         assert_eq!(app.version.as_deref(), Some("1.2.3"));
+        assert!(app.display_icon.is_none());
         assert_eq!(app.installer_type, InstallerType::Msi);
         assert_eq!(
             app.uninstall_string.as_deref(),

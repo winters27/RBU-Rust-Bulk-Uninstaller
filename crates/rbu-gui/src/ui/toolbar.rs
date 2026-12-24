@@ -529,7 +529,7 @@ fn selected_apps_pill(
             WidgetType::Button,
             true,
             format!(
-                "Selected apps ({selected}), {} reclaimable. Show selected apps.",
+                "Selected apps ({selected}), {} on disk. Show selected apps.",
                 format_size(Some(selected_bytes))
             ),
         )

@@ -70,6 +70,8 @@ impl AppProvider for ScoopAppProvider {
                 .map(str::trim)
                 .filter(|version| !version.is_empty())
                 .map(ToOwned::to_owned);
+            app.install_date = self.fs.created_date(&entry.path);
+            app.install_date_estimated = app.install_date.is_some();
             app.install_location = Some(current);
             let command = scoop_uninstall_command(name);
             app.uninstall_string = command.clone();

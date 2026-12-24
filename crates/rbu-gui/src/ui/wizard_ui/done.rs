@@ -48,7 +48,36 @@ pub(super) fn show(
             .iter()
             .filter(|result| result.status == CleanupStatus::Failed)
             .count();
-        section_title(ui, "Cleanup report");
+        ui.horizontal(|ui| {
+            section_title(ui, "Cleanup report");
+            super::leftovers::rescan_button(ui, wizard, commands);
+        });
+        if wizard.leftover_scanning {
+            return None;
+        }
+        if !wizard.partial.is_empty() {
+            let (count, total, _) = wizard.selection_totals();
+            ui.label(format!(
+                "{} items kept by choice. Each result represents a file or a whole folder.",
+                total - count
+            ));
+        }
+        if let Some(skipped) = report
+            .results
+            .iter()
+            .find(|r| r.status == CleanupStatus::Skipped)
+        {
+            let count = report
+                .results
+                .iter()
+                .filter(|r| r.status == CleanupStatus::Skipped)
+                .count();
+            notice(
+                ui,
+                Tone::Warning,
+                &format!("Skipped {count}. {}", skipped.message),
+            );
+        }
         ui.add_space(6.0);
         ui.columns(4, |columns| {
             stat(&mut columns[0], "Deleted", cleaned, Tone::Success);
@@ -118,7 +147,13 @@ pub(super) fn show(
             .iter()
             .map(|candidate| candidate.id.clone())
             .collect();
-        if !locked.is_empty() {
+        if !locked.is_empty() && wizard.finder_name.is_some() {
+            notice(
+                ui,
+                Tone::Warning,
+                "Close the programs using these files, then run Find leftovers again.",
+            );
+        } else if !locked.is_empty() {
             let count = locked.len();
             card(ui, |ui| {
                 ui.label(theme::semibold("Locked files can still be removed", 12.0));
@@ -149,7 +184,10 @@ pub(super) fn show(
                     && wizard.begin_reboot_schedule()
                     && commands
                         .send(GuiCommand::Cleanup {
-                            candidate_ids: locked,
+                            choices: locked
+                                .into_iter()
+                                .map(|id| (id, rbu_core::junk::CleanupChoice::Whole))
+                                .collect(),
                             backup_registry: false,
                             allow_risky: false,
                             delete_on_reboot: true,
@@ -174,28 +212,47 @@ pub(super) fn show(
         }
         if !report.results.is_empty() {
             card(ui, |ui| {
-                ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                    egui::Grid::new("cleanup-results")
-                        .num_columns(3)
-                        .spacing([12.0, 4.0])
-                        .show(ui, |ui| {
-                            for result in &report.results {
-                                badge(
-                                    ui,
-                                    cleanup_status_label(result.status),
-                                    cleanup_status_tone(result.status),
-                                    &result.message,
-                                );
-                                ui.label(
-                                    RichText::new(result.kind.label())
-                                        .size(11.0)
-                                        .color(tokens.text_muted),
-                                );
-                                ui.label(&result.display);
-                                ui.end_row();
-                            }
-                        });
-                });
+                ScrollArea::vertical().max_height(260.0).show_rows(
+                    ui,
+                    24.,
+                    report.results.len(),
+                    |ui, range| {
+                        for result in &report.results[range] {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), 24.),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(96., 24.),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            badge(
+                                                ui,
+                                                cleanup_status_label(result.status),
+                                                cleanup_status_tone(result.status),
+                                                &result.message,
+                                            );
+                                        },
+                                    );
+                                    ui.add_sized(
+                                        egui::vec2(122., 24.),
+                                        egui::Label::new(
+                                            RichText::new(result.kind.label())
+                                                .size(11.)
+                                                .color(tokens.text_muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(egui::Label::new(&result.display).truncate())
+                                        .on_hover_text(format!(
+                                            "{}\n{}",
+                                            result.display, result.message
+                                        ));
+                                },
+                            );
+                        }
+                    },
+                );
             });
         }
     } else {
@@ -266,7 +323,7 @@ pub(super) fn show(
         }
     }
     ui.add_space(10.0);
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    action_row(ui, |ui| {
         if primary_button(ui, "Close").clicked() {
             wizard.close();
         }

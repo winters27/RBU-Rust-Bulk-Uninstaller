@@ -131,7 +131,13 @@ impl RbuApp {
                 // bulk Unhide action. Delete stays Applications-only: the Hidden
                 // tab is a management view and never offers an uninstall.
                 if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::A)) {
-                    self.model.toggle_select_all_filtered();
+                    if self.tab == Tab::Applications {
+                        let leaves = self.visible_leaf_indices();
+                        let all = self.model.selection_state_in(leaves.iter().copied()).0;
+                        self.model.set_selection_in(&leaves, !all);
+                    } else {
+                        self.model.toggle_select_all_filtered();
+                    }
                 }
                 if self.tab != Tab::Applications || self.scanning {
                     return;
@@ -220,6 +226,9 @@ mod tests {
             flat_rows: crate::state::grouping::FlatRowsCache::default(),
             enrichment_active: false,
             enrichment_generation: 0,
+            pending_storage: Vec::new(),
+            storage_table_rect: None,
+            storage_map_rect: None,
             windows_features_loading: false,
             windows_updates_loading: false,
             windows_features_loaded: false,
@@ -633,6 +642,29 @@ mod tests {
         );
         assert_eq!(app.model.selected.len(), 3);
         assert!(app.model.selected.contains("beta"));
+    }
+
+    #[test]
+    fn bulk_selection_ignores_collapsed_programs() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let mut recent = AppEntry::new("new", "New", rbu_core::AppSource::Registry);
+        recent.install_date = Some(
+            time::OffsetDateTime::now_local()
+                .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
+                .date(),
+        );
+        app.model.set_apps(vec![
+            recent,
+            AppEntry::new("old", "Old", rbu_core::AppSource::Msi),
+        ]);
+        app.group_by = GroupBy::Recent;
+        app.collapsed_groups.insert("recent:other".to_owned());
+        app.apply_actions(&ctx, vec![RowAction::SelectAllFiltered]);
+        assert_eq!(app.model.selected, BTreeSet::from(["new".to_owned()]));
+        app.model.toggle_selection("old");
+        app.apply_actions(&ctx, vec![RowAction::DeselectVisible]);
+        assert_eq!(app.model.selected, BTreeSet::from(["old".to_owned()]));
     }
 
     #[test]

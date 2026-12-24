@@ -147,7 +147,13 @@ fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
     for other in group.iter().skip(1) {
         fill(&mut merged.publisher, &other.publisher);
         fill(&mut merged.version, &other.version);
-        fill(&mut merged.install_date, &other.install_date);
+        if other.install_date.is_some()
+            && (merged.install_date.is_none()
+                || (merged.install_date_estimated && !other.install_date_estimated))
+        {
+            merged.install_date = other.install_date;
+            merged.install_date_estimated = other.install_date_estimated;
+        }
         fill(&mut merged.install_location, &other.install_location);
         fill(&mut merged.uninstall_string, &other.uninstall_string);
         fill(
@@ -156,6 +162,7 @@ fn merge_group(mut group: Vec<AppEntry>) -> AppEntry {
         );
         merge_quiet_support(&mut merged.quiet_support, other.quiet_support);
         fill(&mut merged.display_icon, &other.display_icon);
+        fill(&mut merged.provider_icon, &other.provider_icon);
         fill(&mut merged.registry_key, &other.registry_key);
         fill(&mut merged.custom_note, &other.custom_note);
 
@@ -385,6 +392,23 @@ mod tests {
 
     fn app(id: &str, name: &str, source: AppSource) -> AppEntry {
         AppEntry::new(id, name, source)
+    }
+
+    #[test]
+    fn declared_install_date_wins_over_estimate_in_either_order() {
+        let mut declared = AppEntry::new("a", "Example", AppSource::Registry);
+        declared.install_date = crate::util::parse_install_date("20241001");
+        let mut estimated = AppEntry::new("b", "Example", AppSource::Msi);
+        estimated.install_date = crate::util::parse_install_date("20250101");
+        estimated.install_date_estimated = true;
+        for (a, b) in [
+            (declared.clone(), estimated.clone()),
+            (estimated, declared.clone()),
+        ] {
+            let merged = super::merge_group(vec![a, b]);
+            assert_eq!(merged.install_date, declared.install_date);
+            assert!(!merged.install_date_estimated);
+        }
     }
 
     #[test]

@@ -1,6 +1,9 @@
 pub mod enrichment;
 pub mod icons;
 pub mod runtime;
+mod storage;
+
+mod startup_cleanup;
 
 use enrichment::EnrichmentHandle;
 
@@ -38,6 +41,11 @@ use crate::update::{self, PrepareError, PreparedUpdate, UpdateInfo};
 use runtime::GuiRuntime;
 
 pub enum GuiCommand {
+    FindLeftovers(String),
+    RemoveLinkedStartup {
+        entry: Box<StartupEntry>,
+    },
+    RescanLeftovers,
     Rescan {
         include_windows_features: bool,
         include_windows_updates: bool,
@@ -87,10 +95,10 @@ pub enum GuiCommand {
         enabled: bool,
     },
     DeleteStartupBatch {
-        ids: Vec<String>,
+        entries: Vec<StartupEntry>,
     },
     Cleanup {
-        candidate_ids: Vec<String>,
+        choices: BTreeMap<String, rbu_core::junk::CleanupChoice>,
         backup_registry: bool,
         /// The user explicitly unlocked bad-rated leftovers for this run.
         allow_risky: bool,
@@ -194,6 +202,8 @@ pub enum GuiEvent {
     StartupLoading,
     StartupLoaded(StartupListing),
     StartupFailed(String),
+    StartupLinks(Vec<StartupEntry>),
+    StartupReview(Option<String>),
     /// One bulk startup mutation finished: the post-batch listing plus every
     /// per-item outcome, so the GUI reports successes and failures together.
     StartupBatchFinished {
@@ -284,11 +294,10 @@ pub enum GuiEvent {
         generation: u64,
         message: String,
     },
-    /// One background directory-size estimate.
-    EnrichmentSize {
-        app_id: String,
+    /// Batched storage measurements for the current inventory only.
+    EnrichmentSizes {
         generation: u64,
-        bytes: u64,
+        sizes: Vec<(String, rbu_core::model::DiskUsage)>,
     },
     /// Every job of this generation finished (or none was needed).
     EnrichmentFinished {
@@ -337,6 +346,7 @@ pub struct FolderDeletion {
 }
 
 struct ActiveQueue {
+    startup_before: Vec<StartupEntry>,
     events: QueueEvents,
     handle: thread::JoinHandle<QueueSummary>,
     force: bool,
@@ -355,12 +365,48 @@ impl UpdateJob {
 }
 
 struct CleanupContext {
+    startup: startup_cleanup::Scan,
+    removed_name: Option<String>,
     candidates: Vec<JunkCandidate>,
     uninstalled: Vec<AppEntry>,
     remaining: Vec<AppEntry>,
     /// Force runs always require a registry backup, regardless of the per-run
     /// toggle or what a caller sends in `GuiCommand::Cleanup`.
     force_backup: bool,
+}
+
+fn same_removed_entry(
+    current: &AppEntry,
+    removed: &AppEntry,
+    force: bool,
+    fs: &dyn FileSystem,
+) -> bool {
+    current.id == removed.id
+        && current.source == removed.source
+        && current.version == removed.version
+        && current.registry_key == removed.registry_key
+        && current.install_location == removed.install_location
+        && current.uninstall_string == removed.uninstall_string
+        && current.quiet_uninstall_string == removed.quiet_uninstall_string
+        && (force || (current.uninstall_string.is_some() && is_dead_registry_entry(current, fs)))
+}
+
+fn complete_inventory(report: rbu_core::DiscoveryReport) -> Result<Vec<AppEntry>, String> {
+    if report.apps.is_empty() || !report.failures.is_empty() {
+        Err("RBU could not check every app source. Rescan Applications before searching for leftovers.".into())
+    } else {
+        Ok(report.apps)
+    }
+}
+
+fn find_removed_data(
+    runtime: &GuiRuntime,
+    name: &str,
+) -> Result<(AppEntry, rbu_core::JunkReport, Vec<AppEntry>), String> {
+    let apps = complete_inventory(runtime.discovery.discover())?;
+    let live = runtime.startup.list();
+    let (app, report) = startup_cleanup::related_data(runtime, name, &apps, &live)?;
+    Ok((app, report, apps))
 }
 
 pub fn spawn(ctx: Context) -> (Sender<GuiCommand>, Receiver<GuiEvent>) {
@@ -490,9 +536,24 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         cleanup_context = None;
                     } else {
                         emit(&ctx, &events, GuiEvent::LeftoverScanning);
-                        let report = runtime.junk_scanner().scan(&uninstalled, &remaining);
+                        let mut report = runtime.junk_scanner().scan(&uninstalled, &remaining);
+                        let mut startup = startup_cleanup::Scan::after_uninstall(&uninstalled);
+                        startup.refresh(
+                            &runtime,
+                            &uninstalled,
+                            &remaining,
+                            &active_queue.startup_before,
+                            &mut report,
+                        );
+                        emit(
+                            &ctx,
+                            &events,
+                            GuiEvent::StartupLinks(startup.linked.clone()),
+                        );
                         let task_scopes = scheduled_task_scopes(&runtime, &report.candidates);
                         cleanup_context = Some(CleanupContext {
+                            startup,
+                            removed_name: None,
                             candidates: report.candidates.clone(),
                             uninstalled,
                             remaining,
@@ -523,6 +584,113 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
             Err(_) => return,
         };
         match command {
+            GuiCommand::RescanLeftovers => {
+                let result = (|| {
+                    let context = cleanup_context
+                        .as_mut()
+                        .filter(|c| c.removed_name.is_none())
+                        .ok_or("No previous uninstall scan is available.")?;
+                    context.candidates.clear();
+                    let mut remaining = complete_inventory(runtime.discovery.discover())?;
+                    remaining.retain(|app| {
+                        !context.uninstalled.iter().any(|removed| {
+                            same_removed_entry(
+                                app,
+                                removed,
+                                context.force_backup,
+                                runtime.fs.as_ref(),
+                            )
+                        })
+                    });
+                    let mut report = if context.uninstalled.is_empty() {
+                        rbu_core::JunkReport::default()
+                    } else {
+                        runtime
+                            .junk_scanner()
+                            .scan(&context.uninstalled, &remaining)
+                    };
+                    for current in remaining
+                        .iter()
+                        .filter(|app| context.uninstalled.iter().any(|old| old.id == app.id))
+                    {
+                        report.failures.push(rbu_core::JunkFailure {
+                            label: current.display_name.clone(),
+                            message:
+                                "This app is still registered. Its files and keys remain protected."
+                                    .into(),
+                        });
+                    }
+                    context.startup.refresh(
+                        &runtime,
+                        &context.uninstalled,
+                        &remaining,
+                        &[],
+                        &mut report,
+                    );
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::StartupLinks(context.startup.linked.clone()),
+                    );
+                    context.remaining = remaining;
+                    context.candidates = report.candidates.clone();
+                    Ok::<_, String>(report)
+                })();
+                let report = result.unwrap_or_else(|message| rbu_core::JunkReport {
+                    candidates: Vec::new(),
+                    failures: vec![rbu_core::JunkFailure {
+                        label: "Scan again".into(),
+                        message,
+                    }],
+                });
+                let task_scopes = scheduled_task_scopes(&runtime, &report.candidates);
+                emit(
+                    &ctx,
+                    &events,
+                    GuiEvent::LeftoversReady {
+                        candidates: report.candidates,
+                        failures: report.failures,
+                        task_scopes,
+                    },
+                );
+            }
+            GuiCommand::FindLeftovers(name) => {
+                cleanup_context = None;
+                let scan = if discovery_loaded {
+                    find_removed_data(&runtime, &name)
+                } else {
+                    Err("Wait for the application scan to finish.".to_owned())
+                };
+                let report = match scan {
+                    Ok((app, report, remaining)) => {
+                        cleanup_context = Some(CleanupContext {
+                            startup: Default::default(),
+                            removed_name: Some(name),
+                            candidates: report.candidates.clone(),
+                            uninstalled: vec![app],
+                            remaining,
+                            force_backup: false,
+                        });
+                        report
+                    }
+                    Err(message) => rbu_core::JunkReport {
+                        candidates: Vec::new(),
+                        failures: vec![rbu_core::JunkFailure {
+                            label: "Search".into(),
+                            message,
+                        }],
+                    },
+                };
+                emit(
+                    &ctx,
+                    &events,
+                    GuiEvent::LeftoversReady {
+                        candidates: report.candidates,
+                        failures: report.failures,
+                        task_scopes: Default::default(),
+                    },
+                );
+            }
             GuiCommand::ScanProgramFilesCleanup => {
                 if !discovery_loaded {
                     emit(
@@ -732,10 +900,12 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         startup: Some(runtime.startup.clone()),
                         paths: runtime.paths.clone(),
                     };
+                    let startup_before = runtime.startup.list().entries;
                     let (queue, queue_events) =
                         ForceQueue::new(eligible, force_options, force_deps);
                     let handle = thread::spawn(move || queue.run());
                     active = Some(ActiveQueue {
+                        startup_before,
                         events: queue_events,
                         handle,
                         force: true,
@@ -744,10 +914,12 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 }
                 let mut run_options = options.uninstall_options();
                 run_options.hooks = hook_config_from(&options);
+                let startup_before = runtime.startup.list().entries;
                 let (queue, queue_events) =
                     UninstallQueue::new(apps.clone(), run_options, runtime.runner_deps());
                 let handle = thread::spawn(move || queue.run());
                 active = Some(ActiveQueue {
+                    startup_before,
                     events: queue_events,
                     handle,
                     force: false,
@@ -856,13 +1028,69 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 } else {
                     BulkAction::Disable
                 };
-                finish_startup_batch(&runtime.startup, &ctx, &events, &ids, action);
+                finish_startup_batch(&runtime.startup, &ctx, &events, &ids, action, &[]);
             }
-            GuiCommand::DeleteStartupBatch { ids } => {
-                finish_startup_batch(&runtime.startup, &ctx, &events, &ids, BulkAction::Delete);
+            GuiCommand::DeleteStartupBatch { entries } => {
+                let ids: Vec<_> = entries.iter().map(|entry| entry.id.clone()).collect();
+                let removed = finish_startup_batch(
+                    &runtime.startup,
+                    &ctx,
+                    &events,
+                    &ids,
+                    BulkAction::Delete,
+                    &entries,
+                );
+                if removed.iter().any(|entry| {
+                    entry.missing_target.is_some()
+                        || startup_cleanup::removed_task_folder(entry).is_some()
+                }) {
+                    let label = if removed.len() == 1 {
+                        removed[0].name.clone()
+                    } else {
+                        format!("{} entries", removed.len())
+                    };
+                    cleanup_context = Some(CleanupContext {
+                        startup: startup_cleanup::Scan::removed(removed),
+                        removed_name: None,
+                        candidates: vec![],
+                        uninstalled: vec![],
+                        remaining: vec![],
+                        force_backup: false,
+                    });
+                    emit(&ctx, &events, GuiEvent::StartupReview(Some(label)));
+                }
+            }
+            GuiCommand::RemoveLinkedStartup { entry } => {
+                let Some(context) = cleanup_context
+                    .as_mut()
+                    .filter(|c| c.startup.linked.contains(entry.as_ref()))
+                else {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::CleanupFailed("Startup entry changed. Scan again.".into()),
+                    );
+                    continue;
+                };
+                let removed = finish_startup_batch(
+                    &runtime.startup,
+                    &ctx,
+                    &events,
+                    std::slice::from_ref(&entry.id),
+                    BulkAction::Delete,
+                    std::slice::from_ref(entry.as_ref()),
+                );
+                if removed.is_empty() {
+                    let message =
+                        "Could not remove this startup entry. Check permissions and scan again.";
+                    emit(&ctx, &events, GuiEvent::CleanupFailed(message.into()));
+                } else {
+                    context.startup.add_removed(removed);
+                    emit(&ctx, &events, GuiEvent::StartupReview(None));
+                }
             }
             GuiCommand::Cleanup {
-                candidate_ids,
+                choices,
                 backup_registry,
                 allow_risky,
                 delete_on_reboot,
@@ -879,7 +1107,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 let selected: Vec<JunkCandidate> = context
                     .candidates
                     .iter()
-                    .filter(|candidate| candidate_ids.contains(&candidate.id))
+                    .filter(|candidate| choices.contains_key(&candidate.id))
                     .filter(|candidate| is_selectable_with_risky(candidate, allow_risky))
                     .filter(|candidate| backup_registry || !candidate.kind.is_registry())
                     .cloned()
@@ -892,12 +1120,70 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     );
                     continue;
                 }
+                if choices.len() != selected.len() {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::CleanupFailed(
+                            "Selection changed or unavailable. Scan again.".into(),
+                        ),
+                    );
+                    continue;
+                }
+                // A name search carries no uninstall proof. Refresh application
+                // ownership and compare the reviewed snapshot before recycling.
+                let refreshed;
+                let remaining = if context.startup.includes(&selected) {
+                    match context.startup.recheck(&runtime, &selected) {
+                        Ok(apps) => {
+                            refreshed = apps;
+                            &refreshed
+                        }
+                        Err(message) => {
+                            emit(&ctx, &events, GuiEvent::CleanupFailed(message));
+                            continue;
+                        }
+                    }
+                } else if let Some(name) = &context.removed_name {
+                    match find_removed_data(&runtime, name) {
+                        Ok((_, report, apps))
+                            if selected.iter().all(|c| {
+                                c.requires_review
+                                    && (c.kind == rbu_core::JunkKind::AppDataDirectory
+                                        || c.registration.is_some())
+                                    && report.candidates.contains(c)
+                            }) =>
+                        {
+                            refreshed = apps;
+                            &refreshed
+                        }
+                        Ok(_) => {
+                            emit(
+                                &ctx,
+                                &events,
+                                GuiEvent::CleanupFailed(
+                                    "Leftovers or ownership changed. Search again before cleanup."
+                                        .into(),
+                                ),
+                            );
+                            continue;
+                        }
+                        Err(message) => {
+                            emit(&ctx, &events, GuiEvent::CleanupFailed(message));
+                            continue;
+                        }
+                    }
+                } else {
+                    &context.remaining
+                };
                 let min_confidence = selected
                     .iter()
                     .map(|candidate| candidate.confidence)
                     .min()
                     .unwrap_or(ConfidenceLevel::Good);
                 let options = CleanupOptions {
+                    reviewed_user_data: true,
+                    include_app_data: false,
                     min_confidence,
                     allow_questionable: min_confidence <= ConfidenceLevel::Questionable,
                     allow_risky: allow_risky
@@ -906,15 +1192,20 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                             .any(|candidate| candidate.confidence == ConfidenceLevel::Bad),
                     delete_mode: DeleteMode::RecycleBin,
                     permanent_fallback: false,
-                    delete_on_reboot,
+                    delete_on_reboot: delete_on_reboot
+                        && context.removed_name.is_none()
+                        && !context.startup.includes(&selected),
                     backup_root: backup_registry.then(|| runtime.backup_root()).flatten(),
                     dry_run: false,
                 };
                 emit(&ctx, &events, GuiEvent::CleanupStarted);
-                let report = runtime.cleanup_engine(options).run(
-                    &selected,
-                    &context.uninstalled,
-                    &context.remaining,
+                let mut sources = context.uninstalled.clone();
+                sources.extend(context.startup.sources.iter().cloned());
+                let report = runtime.cleanup_engine(options).run_reviewed(
+                    &context.candidates,
+                    &sources,
+                    remaining,
+                    &choices,
                 );
                 emit(&ctx, &events, GuiEvent::CleanupFinished(report));
             }
@@ -1278,6 +1569,7 @@ fn scan(
     enrichment: &EnrichmentHandle,
     enrichment_generation: &mut u64,
 ) {
+    enrichment.cancel();
     emit(ctx, events, GuiEvent::ScanStarted);
     let report = runtime.discovery.discover();
     *last_apps = report.apps.clone();
@@ -1320,7 +1612,6 @@ fn begin_enrichment(
     generation: &mut u64,
     apps: &[AppEntry],
 ) {
-    enrichment.cancel();
     *generation = generation.wrapping_add(1).max(1);
     let current = *generation;
     emit(
@@ -1367,6 +1658,7 @@ fn run_startup_batch(
     manager: &StartupManager,
     ids: &[String],
     action: BulkAction,
+    reviewed: &[StartupEntry],
 ) -> (StartupListing, usize, Vec<StartupMutationFailure>) {
     let mut unique: Vec<String> = Vec::new();
     for id in ids {
@@ -1376,6 +1668,7 @@ fn run_startup_batch(
     }
     let initial = manager.list();
     let mut succeeded = 0;
+    let mut deleted = Vec::new();
     let mut failures = Vec::new();
     for id in &unique {
         let Some(entry) = initial
@@ -1393,9 +1686,25 @@ fn run_startup_batch(
         let result = match action {
             BulkAction::Enable => manager.set_enabled(entry, true, false),
             BulkAction::Disable => manager.set_enabled(entry, false, false),
+            BulkAction::Delete if !reviewed.contains(entry) => {
+                let field = match reviewed.iter().find(|old| old.same_registration(entry)) {
+                    Some(old) if old.command != entry.command => "command",
+                    Some(old) if old.enabled != entry.enabled => "enabled state",
+                    Some(old) if old.launch_path != entry.launch_path => "launcher path",
+                    Some(old) if old.missing_target != entry.missing_target => {
+                        "target availability"
+                    }
+                    _ => "registration",
+                };
+                Err(StartupError::new(
+                    0,
+                    format!("Startup {field} changed. Rescan and review before removing it."),
+                ))
+            }
             BulkAction::Delete => manager.delete(entry, false),
         };
         match result {
+            Ok(()) if action == BulkAction::Delete => deleted.push(entry),
             Ok(()) => succeeded += 1,
             Err(mut error) => {
                 if error.is_access_denied() {
@@ -1412,6 +1721,32 @@ fn run_startup_batch(
         }
     }
     let listing = manager.list();
+    for entry in deleted {
+        let problem = if listing
+            .entries
+            .iter()
+            .any(|live| entry.same_registration(live))
+        {
+            Some("Windows still lists this startup entry. Its files were left alone.")
+        } else if listing
+            .failures
+            .iter()
+            .any(|failure| failure.source == entry.source)
+        {
+            Some("Could not verify removal. Rescan Startup before trying again.")
+        } else {
+            None
+        };
+        if let Some(message) = problem {
+            failures.push(StartupMutationFailure {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                message: message.into(),
+            });
+        } else {
+            succeeded += 1;
+        }
+    }
     (listing, succeeded, failures)
 }
 
@@ -1421,8 +1756,24 @@ fn finish_startup_batch(
     events: &Sender<GuiEvent>,
     ids: &[String],
     action: BulkAction,
-) {
-    let (listing, succeeded, failures) = run_startup_batch(manager, ids, action);
+    reviewed: &[StartupEntry],
+) -> Vec<StartupEntry> {
+    let (listing, succeeded, failures) = run_startup_batch(manager, ids, action, reviewed);
+    let removed = reviewed
+        .iter()
+        .filter(|entry| {
+            action == BulkAction::Delete
+                && ids.contains(&entry.id)
+                && !failures
+                    .iter()
+                    .any(|failure| failure.id.eq_ignore_ascii_case(&entry.id))
+                && !listing
+                    .entries
+                    .iter()
+                    .any(|live| entry.same_registration(live))
+        })
+        .cloned()
+        .collect();
     emit(
         ctx,
         events,
@@ -1433,6 +1784,7 @@ fn finish_startup_batch(
             failures,
         },
     );
+    removed
 }
 
 fn finish_startup_mutation(
@@ -1465,6 +1817,7 @@ fn signature_failure(app_id: String, message: String) -> GuiEvent {
 /// so no spinner is stranded; everything else stays a generic failure.
 fn busy_rejection(command: GuiCommand, message: &str) -> GuiEvent {
     match command {
+        GuiCommand::RemoveLinkedStartup { .. } => GuiEvent::CleanupFailed(message.to_owned()),
         GuiCommand::VerifySignature { app_id } => signature_failure(app_id, message.to_owned()),
         GuiCommand::ResolveWindowTarget => GuiEvent::WindowTargetResolved {
             result: Err(message.to_owned()),
@@ -1917,6 +2270,62 @@ fn open_services() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rescan_distinguishes_a_dead_key_from_a_reinstalled_or_pending_app() {
+        use rbu_core::{
+            AppEntry, AppSource, RealFileSystem, RegistryHive, RegistryKey, RegistryView,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("uninstall.exe");
+        let mut old = AppEntry::new("id", "Example", AppSource::Registry);
+        old.registry_key = Some(RegistryKey::new(
+            RegistryHive::Hkcu,
+            RegistryView::Native64,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Example",
+        ));
+        old.uninstall_string = Some(format!("\"{}\"", file.display()));
+        let mut current = old.clone();
+        assert!(super::same_removed_entry(
+            &current,
+            &old,
+            false,
+            &RealFileSystem
+        ));
+        current.version = Some("2".into());
+        assert!(!super::same_removed_entry(
+            &current,
+            &old,
+            false,
+            &RealFileSystem
+        ));
+        std::fs::write(&file, b"pending").unwrap();
+        assert!(!super::same_removed_entry(
+            &old,
+            &old,
+            false,
+            &RealFileSystem
+        ));
+        assert!(super::same_removed_entry(&old, &old, true, &RealFileSystem));
+    }
+
+    #[test]
+    fn name_search_rejects_partial_inventory() {
+        let mut report = rbu_core::DiscoveryReport {
+            apps: vec![rbu_core::AppEntry::new(
+                "a",
+                "Example",
+                rbu_core::AppSource::Registry,
+            )],
+            failures: vec![],
+        };
+        assert!(super::complete_inventory(report.clone()).is_ok());
+        report.failures.push(rbu_core::ProviderFailure {
+            provider: "registry".into(),
+            message: "unavailable".into(),
+        });
+        assert!(super::complete_inventory(report).is_err());
+    }
+
     use super::*;
     use rbu_core::{StartupManager, StartupStore};
 
@@ -2077,7 +2486,7 @@ mod tests {
                 enabled: true,
             },
             GuiCommand::DeleteStartupBatch {
-                ids: vec!["a".to_owned()],
+                entries: vec![fake_entry("a", true)],
             },
         ] {
             match busy_rejection(command, "busy") {
@@ -2094,6 +2503,8 @@ mod tests {
         errors: Mutex<BTreeMap<String, StartupError>>,
         toggles: Mutex<Vec<(String, bool)>>,
         deletes: Mutex<Vec<String>>,
+        no_effect: bool,
+        partial_after_delete: bool,
     }
 
     impl StartupStore for FakeStartupStore {
@@ -2102,7 +2513,14 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             StartupListing {
                 entries: self.entries.lock().unwrap().clone(),
-                failures: Vec::new(),
+                failures: if self.partial_after_delete && !self.deletes.lock().unwrap().is_empty() {
+                    vec![rbu_core::StartupFailure {
+                        source: StartupSource::Run,
+                        message: "read failed".into(),
+                    }]
+                } else {
+                    vec![]
+                },
             }
         }
 
@@ -2127,11 +2545,108 @@ mod tests {
                 return Err(error);
             }
             self.deletes.lock().unwrap().push(entry.id.clone());
+            if self.no_effect {
+                return Ok(());
+            }
             self.entries
                 .lock()
                 .unwrap()
                 .retain(|stored| stored.id != entry.id);
             Ok(())
+        }
+    }
+
+    #[test]
+    fn startup_does_not_claim_success_on_no_effect_or_incomplete_readback() {
+        for no_effect in [true, false] {
+            let entry = fake_entry("Stale", true);
+            let manager = StartupManager::new(Arc::new(FakeStartupStore {
+                entries: Mutex::new(vec![entry.clone()]),
+                no_effect,
+                partial_after_delete: !no_effect,
+                ..Default::default()
+            }));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let removed = super::finish_startup_batch(
+                &manager,
+                &egui::Context::default(),
+                &tx,
+                std::slice::from_ref(&entry.id),
+                BulkAction::Delete,
+                std::slice::from_ref(&entry),
+            );
+            assert!(removed.is_empty());
+            let GuiEvent::StartupBatchFinished {
+                succeeded,
+                failures,
+                ..
+            } = rx.recv().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(succeeded, 0);
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].name, "Stale");
+        }
+    }
+
+    #[test]
+    fn startup_scan_only_receives_successful_deletes() {
+        let good = fake_entry("Good", true);
+        let denied = fake_entry("Denied", true);
+        let ids = vec![good.id.clone(), denied.id.clone()];
+        let reviewed = vec![good.clone(), denied.clone()];
+        let (store, manager) = fake_manager(reviewed.clone());
+        store
+            .errors
+            .lock()
+            .unwrap()
+            .insert(denied.id, StartupError::new(5, "denied"));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let removed =
+            super::finish_startup_batch(&manager, &ctx, &tx, &ids, BulkAction::Delete, &reviewed);
+        assert_eq!(removed, vec![good]);
+        assert!(super::finish_startup_batch(
+            &manager,
+            &ctx,
+            &tx,
+            &ids,
+            BulkAction::Delete,
+            &reviewed
+        )
+        .is_empty());
+        assert!(super::finish_startup_batch(
+            &manager,
+            &ctx,
+            &tx,
+            &ids,
+            BulkAction::Disable,
+            &reviewed
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn startup_delete_rejects_replaced_commands_and_restored_files() {
+        let current = fake_entry("Example", true);
+        let (_store, manager) = fake_manager(vec![current.clone()]);
+        for restored in [false, true] {
+            let mut old = current.clone();
+            if restored {
+                old.missing_target = Some(r"C:\Demo.exe".into());
+            } else {
+                old.command = "previous.exe".to_owned();
+            }
+            let (listing, succeeded, failures) = run_startup_batch(
+                &manager,
+                std::slice::from_ref(&current.id),
+                BulkAction::Delete,
+                &[old],
+            );
+            assert_eq!(listing.entries.len(), 1);
+            assert_eq!(succeeded, 0);
+            assert_eq!(failures.len(), 1);
         }
     }
 
@@ -2168,7 +2683,8 @@ mod tests {
         ];
         let ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
         let (store, manager) = fake_manager(entries);
-        let (listing, succeeded, failures) = run_startup_batch(&manager, &ids, BulkAction::Disable);
+        let (listing, succeeded, failures) =
+            run_startup_batch(&manager, &ids, BulkAction::Disable, &[]);
         assert_eq!(list_calls(&store), 2);
         assert_eq!(succeeded, 3);
         assert!(failures.is_empty(), "{failures:?}");
@@ -2196,7 +2712,7 @@ mod tests {
             .unwrap()
             .insert(ids[2].clone(), StartupError::new(42, "boom"));
         let (_listing, succeeded, failures) =
-            run_startup_batch(&manager, &ids, BulkAction::Disable);
+            run_startup_batch(&manager, &ids, BulkAction::Disable, &[]);
         assert_eq!(list_calls(&store), 2);
         assert_eq!(succeeded, 2);
         assert_eq!(failures.len(), 2);
@@ -2229,7 +2745,7 @@ mod tests {
         ids.push("run:gone".to_owned());
         let (store, manager) = fake_manager(entries);
         let (_listing, succeeded, failures) =
-            run_startup_batch(&manager, &ids, BulkAction::Disable);
+            run_startup_batch(&manager, &ids, BulkAction::Disable, &[]);
         assert_eq!(list_calls(&store), 2);
         assert_eq!(succeeded, 1);
         assert_eq!(failures.len(), 1);
@@ -2253,7 +2769,7 @@ mod tests {
         // Reorder so the uppercase duplicates follow their lowercase first-seen ids.
         let (store, manager) = fake_manager(entries);
         let (_listing, succeeded, failures) =
-            run_startup_batch(&manager, &ids, BulkAction::Disable);
+            run_startup_batch(&manager, &ids, BulkAction::Disable, &[]);
         assert_eq!(succeeded, 2);
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(store.toggles.lock().unwrap().len(), 2);
@@ -2272,8 +2788,9 @@ mod tests {
             .map(|entry| entry.id.clone())
             .collect();
         let kept = entries[2].clone();
-        let (store, manager) = fake_manager(entries);
-        let (listing, succeeded, failures) = run_startup_batch(&manager, &ids, BulkAction::Delete);
+        let (store, manager) = fake_manager(entries.clone());
+        let (listing, succeeded, failures) =
+            run_startup_batch(&manager, &ids, BulkAction::Delete, &entries);
         assert_eq!(list_calls(&store), 2);
         assert_eq!(succeeded, 2);
         assert!(failures.is_empty(), "{failures:?}");

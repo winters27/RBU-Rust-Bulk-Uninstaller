@@ -99,6 +99,7 @@ mod tests {
                 .entry(PathBuf::from(dir))
                 .or_default()
                 .push(DirEntryMeta {
+                    modified: None,
                     path,
                     is_dir: false,
                     is_file: true,
@@ -114,6 +115,7 @@ mod tests {
                 .entry(PathBuf::from(dir))
                 .or_default()
                 .push(DirEntryMeta {
+                    modified: None,
                     path: path.clone(),
                     is_dir: true,
                     is_file: false,
@@ -131,6 +133,7 @@ mod tests {
                 .entry(PathBuf::from(dir))
                 .or_default()
                 .push(DirEntryMeta {
+                    modified: None,
                     path,
                     is_dir,
                     is_file: !is_dir,

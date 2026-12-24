@@ -44,7 +44,7 @@ https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
 ## Highlights
 
 - **14-Source Parallel Discovery:** Scans Registry (HKLM/HKCU 32- and 64-bit), MSI, Microsoft Store/MSIX, Winget, Scoop, Chocolatey, Steam, Epic, GOG, EA App, Ubisoft Connect, orphaned/portable app folders, plus opt-in Windows Optional Features and removable Windows Updates.
-- **Modern 4-Zone Fluent UI:** Redesigned Startup Manager with a 2-column collapsible sidebar, status rails, synced source/scope pills, warning banner, and bidirectional **Boot** ↔ Startup Manager jumps. Applications adds `DRIVES` filtering, shared resizable table columns, pinned active-filter chips, grouped virtualized table (`Source`, `Publisher`, `Certificate`, `Install date`, `Size`), resizable **Disk Footprint** treemap with hover sync, slide-over **Inspector**, Dark/Light/System themes, and opt-in Classic BCU row tinting.
+- **Modern 4-Zone Fluent UI:** Redesigned Startup Manager with a 2-column collapsible sidebar, status rails, synced source/scope pills, warning banner, and bidirectional **Boot** ↔ Startup Manager jumps. Applications adds `DRIVES` filtering, shared resizable table columns, pinned active-filter chips, grouped virtualized table (`New programs` by default, `Source`, `Publisher`, `Certificate`, `Install date`, `Size`), resizable **Disk Footprint** treemap with app icons and hover sync, slide-over **Inspector**, Dark/Light/System themes, and configurable Classic BCU row tinting.
 - **Smart Bulk & Force Uninstall:** Runs interactive installers before quiet ones, supports opt-in parallel non-MSI execution (with serialized MSI), Chromium-aware exit verification, manual **Retry** / **Terminate Hung**, pre/post hooks, and **Force Uninstall** for broken uninstallers. Consistent **Abort** / **Terminate Hung** cancellation reaches Force hooks, removal stages, and AppX removal; Installer Quirks surface in CLI `--dry-run` and the Inspector.
 - **Safe Leftover & Registry Cleanup:** Confidence-scored cleanup (`VeryGood` to `Bad`) for leftover folders, AppData/ProgramData, shortcuts, registry keys, scheduled tasks, dead uninstall entries, and unclaimed Program Files folders, with dedicated `WindowsComponent` guards and an opt-in elevated delete-on-reboot fallback for locked leftovers.
 - **Fast Triage & Power Tools:** Background signature verification and folder sizing, persistent cross-search selection + **Selected Apps** popover, field/regex search, local tags (`Safe`, `Bloatware`, `Caution`), **Target Window** crosshair + `.lnk`/folder drag-and-drop matching, reusable `.rbul` presets and read-only `.bcul` list import (GUI & CLI), Startup Manager with inline toggles, default-browser web search, uninstall history, and SHA-256 verified in-app updates.
@@ -117,6 +117,8 @@ rbu uninstall "winget:Git.Git" --dry-run
 
 # Quiet uninstall with restore point and leftover cleanup
 rbu uninstall "winget:Git.Git" --quiet --restore-point --remove-junk good
+# Review the dry run before including settings and personal files.
+rbu uninstall "winget:Git.Git" --dry-run --remove-junk good --include-app-data
 
 # Register locked leftovers for deletion at next reboot (elevated, requires --remove-junk)
 rbu uninstall "winget:Git.Git" --quiet --remove-junk good --delete-on-reboot
@@ -139,6 +141,26 @@ rbu update --check
 ```
 
 **Exit codes:** `0` success · `1` failure/aborted · `2` usage error · `3` partial success · `4` reboot required.
+
+### Reviewing leftovers and restoring startup entries
+
+Use the leftover finder to search by application name after the app is gone.
+Clear a checkbox to keep a specific file. RBU skips folders it cannot fully
+list. Use **Open folder** to inspect them in Explorer. On the command line,
+`--remove-junk` keeps application data unless you add `--include-app-data`.
+The confidence threshold and shared path checks still apply.
+
+Before removing a startup entry, RBU saves a copy under
+`%LOCALAPPDATA%\rbu\startup-backups`. Removal stops if the copy fails.
+Keep these files private. They can contain command arguments. Each backup
+has an `entry.txt` with the original location and enabled state.
+
+- For Run or RunOnce, inspect `entry.reg` and use the import command in
+  its comment to restore the original registry view.
+- For a scheduled task, import `task.xml` in the original Task Scheduler
+  folder. You may need to recreate the folder or supply account credentials.
+- For a Startup file, copy `item.bin` back to the exact path in `entry.txt`,
+  including the disabled suffix if present.
 
 ## Building from Source
 

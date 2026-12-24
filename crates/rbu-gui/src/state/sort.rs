@@ -155,7 +155,7 @@ fn compare(
         SortKey::Name => rbu_core::util::cmp_ignore_case(&left.display_name, &right.display_name),
         SortKey::Publisher => optional_text(left.publisher.as_deref(), right.publisher.as_deref()),
         SortKey::Version => optional_text(left.version.as_deref(), right.version.as_deref()),
-        SortKey::Size => optional_value(left.estimated_size_bytes, right.estimated_size_bytes),
+        SortKey::Size => optional_value(left.footprint_bytes(), right.footprint_bytes()),
         SortKey::InstallDate => optional_value(left.install_date, right.install_date),
         SortKey::Source => source_label(left.source).cmp(source_label(right.source)),
         SortKey::Certificate => certificate_rank(left.certificate_status)

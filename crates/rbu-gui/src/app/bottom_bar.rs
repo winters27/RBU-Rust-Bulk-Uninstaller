@@ -1,4 +1,4 @@
-//! Status bar: tab-aware counts, shown footprint, reclaimable selection
+//! Status bar: tab-aware counts, shown footprint, on disk selection
 //! wording, clickable mode pills, and the transient status message.
 
 use super::*;
@@ -383,13 +383,10 @@ pub(super) fn format_shown_summary(
 }
 
 /// Applications and Hidden include the selected byte total with explicit
-/// reclaimable wording; Startup entries have no size, so they stay count-only.
+/// on disk wording; Startup entries have no size, so they stay count-only.
 fn selection_summary(count: usize, bytes: Option<u64>) -> String {
     match bytes {
-        Some(bytes) => format!(
-            "{count} selected ({} reclaimable)",
-            format_size(Some(bytes))
-        ),
+        Some(bytes) => format!("{count} selected ({} on disk)", format_size(Some(bytes))),
         None => format!("{count} selected"),
     }
 }
@@ -402,7 +399,7 @@ mod tests {
     fn selection_summary_omits_size_only_for_startup() {
         assert_eq!(
             selection_summary(3, Some(2_048)),
-            "3 selected (2.0 KB reclaimable)"
+            "3 selected (2.0 KB on disk)"
         );
         assert_eq!(selection_summary(3, None), "3 selected");
     }
@@ -545,7 +542,7 @@ mod tests {
         use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
 
         let summary = format_shown_summary(284, 518, 118, 24_600_000_000);
-        let selection = "2 selected (4.0 KB reclaimable)";
+        let selection = "2 selected (4.0 KB on disk)";
         for theme_setting in THEMES {
             for width in [1280.0_f32, 960.0, 640.0] {
                 let shapes = paint(width, 720.0, theme_setting, |ui| {

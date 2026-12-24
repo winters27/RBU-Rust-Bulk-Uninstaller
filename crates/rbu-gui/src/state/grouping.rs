@@ -36,6 +36,7 @@ pub enum FlatRow {
 #[derive(Default)]
 pub struct FlatRowsCache {
     revision: u64,
+    today: Option<time::Date>,
     group_by: GroupBy,
     collapsed: BTreeSet<String>,
     rows: Vec<FlatRow>,
@@ -51,14 +52,17 @@ impl FlatRowsCache {
         group_by: GroupBy,
         collapsed: &BTreeSet<String>,
     ) {
+        let today = reference_date(group_by);
         if self.valid
+            && self.today == today
             && self.revision == revision
             && self.group_by == group_by
             && self.collapsed == *collapsed
         {
             return;
         }
-        self.rows = flatten(apps, filtered_indices, group_by, collapsed);
+        self.rows = flatten_at(apps, filtered_indices, group_by, collapsed, today);
+        self.today = today;
         self.revision = revision;
         self.group_by = group_by;
         self.collapsed.clone_from(collapsed);
@@ -105,13 +109,45 @@ fn size_identity(bytes: Option<u64>) -> (&'static str, &'static str, u32) {
     }
 }
 
-fn group_identity(group_by: GroupBy, app: &AppEntry) -> GroupIdentity {
+fn reference_date(mode: GroupBy) -> Option<time::Date> {
+    (mode == GroupBy::Recent).then(|| {
+        time::OffsetDateTime::now_local()
+            .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
+            .date()
+    })
+}
+
+fn group_identity(group_by: GroupBy, app: &AppEntry, today: Option<time::Date>) -> GroupIdentity {
     match group_by {
         GroupBy::None => GroupIdentity {
             key: String::new(),
             label: String::new(),
             rank: 0,
         },
+        GroupBy::Recent => {
+            let recent = today
+                .zip(app.install_date)
+                .is_some_and(|(now, date)| (0..=7).contains(&(now - date).whole_days()));
+            if recent && app.source == rbu_core::AppSource::AppX {
+                GroupIdentity {
+                    key: "recent:store".into(),
+                    label: "New or updated Store apps".into(),
+                    rank: 1,
+                }
+            } else if recent {
+                GroupIdentity {
+                    key: "recent:new".into(),
+                    label: "New programs".into(),
+                    rank: 0,
+                }
+            } else {
+                GroupIdentity {
+                    key: "recent:other".into(),
+                    label: "Other programs".into(),
+                    rank: 2,
+                }
+            }
+        }
         GroupBy::Source => {
             let (rank, label) = SOURCE_FILTERS
                 .iter()
@@ -162,7 +198,7 @@ fn group_identity(group_by: GroupBy, app: &AppEntry) -> GroupIdentity {
             },
         },
         GroupBy::Size => {
-            let (slug, label, rank) = size_identity(app.estimated_size_bytes);
+            let (slug, label, rank) = size_identity(app.footprint_bytes());
             GroupIdentity {
                 key: format!("size:{slug}"),
                 label: label.to_owned(),
@@ -174,7 +210,7 @@ fn group_identity(group_by: GroupBy, app: &AppEntry) -> GroupIdentity {
 
 /// Stable group key for one app under `group_by`, e.g. `source:registry`.
 pub fn group_key(group_by: GroupBy, app: &AppEntry) -> String {
-    group_identity(group_by, app).key
+    group_identity(group_by, app, reference_date(group_by)).key
 }
 
 struct Accum {
@@ -195,6 +231,22 @@ pub fn flatten(
     group_by: GroupBy,
     collapsed: &BTreeSet<String>,
 ) -> Vec<FlatRow> {
+    flatten_at(
+        apps,
+        filtered_indices,
+        group_by,
+        collapsed,
+        reference_date(group_by),
+    )
+}
+
+fn flatten_at(
+    apps: &[AppEntry],
+    filtered_indices: &[usize],
+    group_by: GroupBy,
+    collapsed: &BTreeSet<String>,
+    today: Option<time::Date>,
+) -> Vec<FlatRow> {
     if group_by == GroupBy::None {
         return filtered_indices.iter().copied().map(FlatRow::App).collect();
     }
@@ -204,7 +256,7 @@ pub fn flatten(
         let Some(app) = apps.get(index) else {
             continue;
         };
-        let identity = group_identity(group_by, app);
+        let identity = group_identity(group_by, app, today);
         let group = accum.entry(identity.key).or_insert_with(|| Accum {
             label: identity.label,
             rank: identity.rank,
@@ -212,7 +264,7 @@ pub fn flatten(
             total_bytes: None,
         });
         group.indices.push(index);
-        if let Some(bytes) = app.estimated_size_bytes {
+        if let Some(bytes) = app.footprint_bytes() {
             group.total_bytes = Some(group.total_bytes.unwrap_or(0).saturating_add(bytes));
         }
     }
@@ -220,7 +272,7 @@ pub fn flatten(
     let mut groups: Vec<(String, Accum)> = accum.into_iter().collect();
     match group_by {
         GroupBy::None => {}
-        GroupBy::Source | GroupBy::Certificate | GroupBy::Size => {
+        GroupBy::Recent | GroupBy::Source | GroupBy::Certificate | GroupBy::Size => {
             // Ranks are unique per group for these modes; key breaks ties for
             // defensive fallbacks (e.g. two future sources sharing a rank).
             groups.sort_by(|a, b| a.1.rank.cmp(&b.1.rank).then_with(|| a.0.cmp(&b.0)));
@@ -488,6 +540,108 @@ mod tests {
             groups(&rows),
             vec![("size:unknown", "Unknown size", 1, None, false)]
         );
+    }
+
+    #[test]
+    fn recent_groups_preserve_sort_filter_and_local_day_boundaries() {
+        let today = date(2026, 1);
+        let apps: Vec<_> = [Some(8), Some(7), None, Some(0), Some(-1), Some(2)]
+            .into_iter()
+            .enumerate()
+            .map(|(index, age)| {
+                let mut entry = app(&index.to_string(), AppSource::Registry);
+                entry.install_date = age.map(|days| today - time::Duration::days(days));
+                entry
+            })
+            .collect();
+        let filtered = [2, 3, 4, 1, 0];
+        let rows = flatten_at(
+            &apps,
+            &filtered,
+            GroupBy::Recent,
+            &BTreeSet::new(),
+            Some(today),
+        );
+        assert_eq!(
+            groups(&rows),
+            vec![
+                ("recent:new", "New programs", 2, None, false),
+                ("recent:other", "Other programs", 3, None, false),
+            ]
+        );
+        assert_eq!(app_rows(&rows), vec![3, 1, 2, 4, 0]);
+        let collapsed = BTreeSet::from(["recent:other".to_owned()]);
+        let rows = flatten_at(&apps, &filtered, GroupBy::Recent, &collapsed, Some(today));
+        assert_eq!(app_rows(&rows), vec![3, 1]);
+    }
+
+    #[test]
+    fn recent_store_apps_have_independent_counts_order_and_collapse() {
+        let today = date(2026, 1);
+        let apps: Vec<_> = [
+            (AppSource::AppX, Some(7), 14),
+            (AppSource::Registry, Some(7), 20),
+            (AppSource::AppX, Some(8), 1),
+            (AppSource::AppX, None, 2),
+            (AppSource::AppX, Some(0), 6),
+            (AppSource::Msi, Some(1), 50),
+            (AppSource::AppX, Some(-1), 3),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (source, age, bytes))| {
+            let mut entry = app(&i.to_string(), source);
+            entry.install_date = age.map(|n| today - time::Duration::days(n));
+            entry.install_date_estimated = entry.install_date.is_some();
+            entry.estimated_size_bytes = Some(bytes);
+            entry
+        })
+        .collect();
+        let rows = |indices: &[usize], collapsed: &[&str]| {
+            flatten_at(
+                &apps,
+                indices,
+                GroupBy::Recent,
+                &collapsed.iter().map(|key| key.to_string()).collect(),
+                Some(today),
+            )
+        };
+        let all = [4, 5, 3, 0, 6, 1, 2];
+        let expanded = rows(&all, &[]);
+        assert_eq!(
+            groups(&expanded),
+            vec![
+                ("recent:new", "New programs", 2, Some(70), false),
+                (
+                    "recent:store",
+                    "New or updated Store apps",
+                    2,
+                    Some(20),
+                    false
+                ),
+                ("recent:other", "Other programs", 3, Some(6), false),
+            ]
+        );
+        assert_eq!(app_rows(&expanded), vec![5, 1, 4, 0, 3, 6, 2]);
+        assert_eq!(
+            app_rows(&rows(&all, &["recent:store"])),
+            vec![5, 1, 3, 6, 2]
+        );
+        assert_eq!(
+            app_rows(&rows(&all, &["recent:new", "recent:other"])),
+            vec![4, 0]
+        );
+        assert_eq!(
+            groups(&rows(&[0], &[])),
+            vec![(
+                "recent:store",
+                "New or updated Store apps",
+                1,
+                Some(14),
+                false
+            )]
+        );
+        assert_eq!(groups(&rows(&[1, 2], &[])).len(), 2);
     }
 
     #[test]

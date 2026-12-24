@@ -7,7 +7,7 @@ use super::*;
 use crate::ui::inspector::{close_button, danger_cta, field, mono_block, row_button, section};
 use crate::ui::{focus_ring, row_action_button, secondary_visuals};
 
-/// `Delete entry` plus the divider above it, kept out of the scroll region.
+/// `Remove startup entry` plus the divider above it, kept out of the scroll region.
 const FOOTER_HEIGHT: f32 = 55.0;
 
 pub(crate) fn show(
@@ -93,7 +93,7 @@ pub(crate) fn show(
                     if entry.enabled { "Enabled" } else { "Disabled" },
                     false,
                 );
-                field(ui, "Source", entry.source.label(), false);
+
                 field(
                     ui,
                     "Scope",
@@ -108,6 +108,13 @@ pub(crate) fn show(
                     go_to_app = Some(app_id);
                 }
 
+                if let Some(path) = &entry.missing_target {
+                    ui.label(RichText::new("Target missing").color(tokens.warning));
+                    mono_block(ui, &path.display().to_string(), true);
+                    if entry.launch_path.is_some() {
+                        ui.label("After removal, review the launcher files for cleanup.");
+                    }
+                }
                 section(ui, "Command");
                 mono_block(ui, &entry.command, true);
                 ui.add_space(6.0);
@@ -161,6 +168,20 @@ pub(crate) fn show(
                     {
                         copy = true;
                     }
+                    if let Some(app) = uninstall_owner(entry, context.model) {
+                        if row_button(
+                            ui,
+                            !busy,
+                            row_action_button(ui, uninstall_label(&app.display_name), !busy),
+                        )
+                        .on_hover_text(format!("Review uninstalling {}", app.display_name))
+                        .clicked()
+                        {
+                            actions.push(StartupAction::UninstallApp {
+                                app_id: app.id.clone(),
+                            });
+                        }
+                    }
                     if owner.is_some()
                         && row_button(ui, true, row_action_button(ui, "Go to app", true)).clicked()
                     {
@@ -177,16 +198,18 @@ pub(crate) fn show(
         ui.add_space(8.0);
         let blocked = entry.scope == StartupScope::Machine && !context.elevated;
         let delete = ui
-            .add_enabled_ui(!state.busy && !blocked, |ui| danger_cta(ui, "Delete entry"))
+            .add_enabled_ui(!state.busy && !blocked, |ui| {
+                danger_cta(ui, "Remove startup entry")
+            })
             .inner;
         let delete = if blocked {
             delete.on_disabled_hover_text(
-                "Restart RBU as administrator to delete machine-wide entries",
+                "Restart RBU as administrator to remove machine-wide entries",
             )
         } else if state.busy {
             delete.on_disabled_hover_text("An entry operation is running")
         } else {
-            delete.on_hover_text("Delete this startup entry")
+            delete.on_hover_text("Review removing this entry without running an app uninstaller.")
         };
         if delete.clicked() {
             state.delete_targets = vec![entry.id.clone()];
@@ -200,7 +223,7 @@ pub(crate) fn show(
         }
         if open_location {
             actions.push(StartupAction::OpenLocation {
-                command: entry.command.clone(),
+                command: entry.location_command(),
             });
         }
         if let Some(key) = open_key {
@@ -251,7 +274,7 @@ fn owner_field(ui: &mut Ui, owner: Option<(&str, &str)>) -> Option<String> {
             }
             None => {
                 ui.label(RichText::new("—").size(12.0).color(tokens.text_faint))
-                    .on_hover_text("No installed application owns this command");
+                    .on_hover_text("No installed app could be matched");
             }
         });
     });
@@ -460,7 +483,7 @@ mod tests {
                 "Location / Registry key",
                 "Status",
                 "Enabled",
-                "Run",
+                "Run · User",
                 "User — this user",
                 "Owning app",
                 "Spotify",
@@ -469,7 +492,7 @@ mod tests {
                 "Copy cmd",
                 "Go to app",
                 "Disable",
-                "Delete entry",
+                "Remove startup entry",
             ] {
                 assert!(
                     labels.iter().any(|label| label == expected),
@@ -485,12 +508,12 @@ mod tests {
         let shapes = panel.paint();
         let cta = texts(&shapes)
             .into_iter()
-            .find(|(label, _)| label == "Delete entry")
+            .find(|(label, _)| label == "Remove startup entry")
             .map(|(_, rect)| rect)
             .expect("the pinned CTA paints");
         assert!(
             cta.top() > HEIGHT * 0.8,
-            "Delete entry is not pinned to the footer: {cta:?}"
+            "Remove startup entry is not pinned to the footer: {cta:?}"
         );
         assert!(
             hairline_rects(&shapes)
@@ -506,7 +529,8 @@ mod tests {
 
         let mut unelevated = Panel::new(ThemeSetting::Light, machine_entry(), false);
         let shapes = unelevated.paint();
-        let delete = text_color(&shapes, "Delete entry").expect("Delete entry paints");
+        let delete =
+            text_color(&shapes, "Remove startup entry").expect("Remove startup entry paints");
         assert!(
             delete.a() < 255,
             "the machine-wide CTA must read as disabled, got {delete:?}"
@@ -520,7 +544,7 @@ mod tests {
         let mut elevated = Panel::new(ThemeSetting::Light, machine_entry(), true);
         let shapes = elevated.paint();
         assert_eq!(
-            text_color(&shapes, "Delete entry"),
+            text_color(&shapes, "Remove startup entry"),
             Some(tokens.text),
             "elevation enables the CTA"
         );

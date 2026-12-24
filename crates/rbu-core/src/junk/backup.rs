@@ -43,6 +43,16 @@ impl RegistryBackup {
         backup_root: &Path,
         keys: &[RegistryKey],
     ) -> Result<Self, RegistryError> {
+        Self::build_reviewed(reader, writer, backup_root, keys, &[])
+    }
+
+    pub(super) fn build_reviewed(
+        reader: &dyn RegistryReader,
+        writer: &dyn FileWriter,
+        backup_root: &Path,
+        keys: &[RegistryKey],
+        registrations: &[(&RegistryKey, Option<&RegistryValue>)],
+    ) -> Result<Self, RegistryError> {
         let created_unix = time::OffsetDateTime::now_utc().unix_timestamp();
         let mut files = Vec::new();
         let mut entries = Vec::new();
@@ -66,6 +76,34 @@ impl RegistryBackup {
                 key: key.path.clone(),
                 file: name,
                 note: "REG_EXPAND_SZ values are exported already expanded".into(),
+            });
+        }
+        // Never export an entire shared key for one broken value. These
+        // snapshots contain either the exact reviewed REG_SZ or an empty key.
+        for &(key, value) in registrations {
+            let mut lines = format!(
+                "Windows Registry Editor Version 5.00\r\n\r\n[{}]\r\n",
+                registry_path(key)
+            );
+            let leaf = value.map_or("", |v| v.name.as_str());
+            if let Some(value) = value {
+                write_value(&mut lines, value);
+            }
+            lines.push_str("\r\n");
+            let name = format!(
+                "{}.reg",
+                stable_path_id("registration", &[hive_tag(key.hive), &key.path, leaf])
+            );
+            files.push((backup_root.join(&name), encode_reg(&lines)));
+            entries.push(BackupEntry {
+                hive: key.hive,
+                view: key.view,
+                key: key.path.clone(),
+                file: name,
+                note: value.map_or_else(
+                    || "Empty app key".to_string(),
+                    |_| format!("Only value {leaf}"),
+                ),
             });
         }
         let manifest = BackupManifest {

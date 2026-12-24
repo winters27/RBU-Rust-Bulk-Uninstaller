@@ -45,26 +45,29 @@ pub fn show_delete_confirm(
     let targets = state.delete_targets.clone();
     let multiple = targets.len() > 1;
     let tokens = theme::tokens_for(ctx.style_of(ctx.theme()).visuals.dark_mode);
-    // Reconciled targets are all still listed, so names aligns with targets.
-    let names: Vec<String> = targets
+    let entries: Vec<_> = targets
         .iter()
         .filter_map(|id| {
             state
-                .listing
-                .as_ref()
-                .and_then(|listing| {
-                    listing
-                        .entries
-                        .iter()
-                        .find(|entry| entry.id.eq_ignore_ascii_case(id))
-                })
-                .map(|entry| entry.name.clone())
+                .entries()
+                .iter()
+                .find(|entry| entry.id.eq_ignore_ascii_case(id))
+                .cloned()
         })
         .collect();
-    let title = if multiple {
-        format!("Delete {} startup entries?", targets.len())
+    let names: Vec<_> = entries.iter().map(|entry| entry.name.clone()).collect();
+    let effect = if entries
+        .iter()
+        .any(|e| e.source == StartupSource::StartupFolder)
+    {
+        "This removes the selected entries, including Startup files or shortcuts. RBU saves a copy in %LOCALAPPDATA%\\rbu\\startup-backups first."
     } else {
-        "Delete startup entry?".to_owned()
+        "RBU saves a copy in %LOCALAPPDATA%\\rbu\\startup-backups before removing the registration. The app stays installed."
+    };
+    let title = if multiple {
+        format!("Remove {} startup entries?", targets.len())
+    } else {
+        "Remove startup entry?".to_owned()
     };
     let mut confirm = false;
     let keys = modal::show_with_keys(
@@ -77,18 +80,17 @@ pub fn show_delete_confirm(
         |_| {},
         |ui| {
             ui.add_space(4.0);
-            ui.label(
-                RichText::new("This removes the entry from the system.")
-                    .size(12.0)
-                    .color(tokens.text_muted),
-            );
+            ui.label(RichText::new(effect).size(12.0).color(tokens.text_muted));
+            if entries.iter().any(|e| e.missing_target.is_some()) {
+                ui.label("After removal, RBU scans for unused launchers, app data and backups. You choose what to recycle.");
+            }
             ui.add_space(6.0);
             match names.len() {
                 1 => {
                     ui.label(theme::semibold(&names[0], 13.0));
                     ui.add_space(2.0);
                     ui.label(
-                        RichText::new(&targets[0])
+                        RichText::new(&entries[0].location)
                             .font(egui::FontId::monospace(11.5))
                             .color(tokens.text_muted),
                     );
@@ -109,9 +111,9 @@ pub fn show_delete_confirm(
             modal::footer(ui, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = if multiple {
-                        format!("Delete {}", targets.len())
+                        format!("Remove {}", targets.len())
                     } else {
-                        "Delete".to_owned()
+                        "Remove".to_owned()
                     };
                     if danger_button(ui, label).clicked() {
                         confirm = true;
@@ -128,9 +130,7 @@ pub fn show_delete_confirm(
         state.batch_pending = true;
         state.error = None;
         if commands
-            .send(GuiCommand::DeleteStartupBatch {
-                ids: targets.clone(),
-            })
+            .send(GuiCommand::DeleteStartupBatch { entries })
             .is_err()
         {
             state.busy = false;

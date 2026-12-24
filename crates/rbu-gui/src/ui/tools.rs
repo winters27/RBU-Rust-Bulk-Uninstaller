@@ -37,6 +37,7 @@ pub struct MenuContext<'a> {
 /// What the dropdown asked the app to do this frame.
 #[derive(Default)]
 pub struct MenuOutput {
+    pub find_leftovers: bool,
     /// The user picked "Export selected…"; the app opens the export dialog.
     pub export: bool,
     /// The user picked "Save preset…".
@@ -132,6 +133,7 @@ pub fn menu(
     );
 
     let mut action = None;
+    let mut find_leftovers = false;
     let mut export = false;
     let mut save_preset = false;
     let mut load_preset = false;
@@ -158,6 +160,17 @@ pub fn menu(
         .show(|ui| {
             ui.set_min_width(MENU_WIDTH);
             let cleanup_enabled = can_scan && !wizard_open;
+            if ui
+                .add_enabled(cleanup_enabled, menu_item("Find leftovers…"))
+                .on_hover_text(
+                    "Find files, registry entries and empty task folders for a removed app",
+                )
+                .on_disabled_hover_text("Wait for scanning to finish and close the current wizard.")
+                .clicked()
+            {
+                find_leftovers = true;
+                ui.close();
+            }
             let cleanup = ui
                 .add_enabled(
                     cleanup_enabled,
@@ -264,6 +277,7 @@ pub fn menu(
         None => {}
     }
     MenuOutput {
+        find_leftovers,
         export,
         save_preset,
         load_preset,

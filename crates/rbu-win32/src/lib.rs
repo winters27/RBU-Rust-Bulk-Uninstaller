@@ -17,6 +17,7 @@ pub mod http;
 pub mod icon;
 pub mod job;
 pub mod known_folders;
+mod local_file;
 pub mod monitor;
 pub mod msi;
 pub mod optional_features;
@@ -30,10 +31,21 @@ pub mod restore;
 pub mod shortcut;
 pub mod signature;
 pub mod startup;
+pub mod storage;
 pub mod update;
 pub mod windows_update;
 
 mod winrt;
+
+fn local_install_date(ticks: i64) -> Option<time::Date> {
+    let seconds = ticks.div_euclid(10_000_000) - 11_644_473_600;
+    let instant = time::OffsetDateTime::from_unix_timestamp(seconds).ok()?;
+    if seconds <= 0 || instant > time::OffsetDateTime::now_utc() {
+        return None;
+    }
+    let offset = time::UtcOffset::local_offset_at(instant).unwrap_or(time::UtcOffset::UTC);
+    Some(instant.to_offset(offset).date())
+}
 
 mod notify {
     use windows::Win32::Foundation::HWND;
@@ -279,3 +291,9 @@ pub use update::{
     spawn_portable_update, InstallerLaunch, StagingGuard, UpdateLaunchError,
 };
 pub use windows_update::Win32WindowsUpdates;
+
+pub fn double_click_interval() -> std::time::Duration {
+    // SAFETY: GetDoubleClickTime only reads the current Windows mouse setting.
+    let ms = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+    std::time::Duration::from_millis(u64::from(ms))
+}

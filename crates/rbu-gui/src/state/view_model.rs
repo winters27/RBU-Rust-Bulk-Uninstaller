@@ -483,7 +483,7 @@ impl AppListModel {
             }
             if let Some(position) = drive.and_then(drive_index) {
                 self.drive_counts[position] += 1;
-                if let Some(bytes) = app.estimated_size_bytes {
+                if let Some(bytes) = app.footprint_bytes() {
                     self.drive_bytes[position] = self.drive_bytes[position].saturating_add(bytes);
                 }
             }
@@ -494,10 +494,10 @@ impl AppListModel {
                 continue;
             }
             filtered.push(index);
-            if app.estimated_size_bytes.unwrap_or(0) > 0 {
+            if app.footprint_bytes().unwrap_or(0) > 0 {
                 sized_visible += 1;
             }
-            if let Some(bytes) = app.estimated_size_bytes {
+            if let Some(bytes) = app.footprint_bytes() {
                 visible_total_bytes = visible_total_bytes.saturating_add(bytes);
             }
         }
@@ -578,51 +578,25 @@ impl AppListModel {
         true
     }
 
-    /// Apply one background directory-size estimate in place, keeping the
-    /// pre-formatted size text, visible totals and sort order coherent without
-    /// losing selection, focus or the range anchor.
-    pub fn apply_estimated_size(&mut self, app_id: &str, bytes: u64) -> bool {
-        let Some(index) = self.apps.iter().position(|app| app.id == app_id) else {
-            return false;
-        };
-        let previous = self.apps[index].estimated_size_bytes;
-        if previous == Some(bytes) {
-            return false;
-        }
-        self.apps[index].estimated_size_bytes = Some(bytes);
-        if let Some(size_text) = self.size_texts.get_mut(index) {
-            *size_text = format_size(Some(bytes));
-        }
-        if self.filtered_indices.contains(&index) {
-            let was_sized = previous.unwrap_or(0) > 0;
-            let is_sized = bytes > 0;
-            match (was_sized, is_sized) {
-                (false, true) => self.sized_visible += 1,
-                (true, false) => self.sized_visible = self.sized_visible.saturating_sub(1),
-                _ => {}
+    /// Update all affected rows in one pass. Re-sort only once per batch.
+    pub fn apply_storage(&mut self, sizes: Vec<(String, rbu_core::model::DiskUsage)>) -> bool {
+        let mut changed = false;
+        for (id, usage) in sizes {
+            let Some(&index) = self.app_index.get(&id) else {
+                continue;
+            };
+            let app = &mut self.apps[index];
+            if app.disk_usage == Some(usage) {
+                continue;
             }
-            self.visible_total_bytes = self
-                .visible_total_bytes
-                .saturating_sub(previous.unwrap_or(0))
-                .saturating_add(bytes);
-            if let Some(position) = self
-                .app_drives
-                .get(index)
-                .copied()
-                .flatten()
-                .and_then(drive_index)
-            {
-                self.drive_bytes[position] = self.drive_bytes[position]
-                    .saturating_sub(previous.unwrap_or(0))
-                    .saturating_add(bytes);
-            }
+            app.disk_usage = Some(usage);
+            self.size_texts[index] = storage_text(app);
+            changed = true;
         }
-        if self.sort.key == SortKey::Size {
+        if changed {
             self.recompute();
-        } else {
-            self.revision = self.revision.wrapping_add(1);
         }
-        true
+        changed
     }
 
     /// Brings `id` back on screen for "Go to app" without disturbing filters
@@ -847,14 +821,36 @@ impl AppListModel {
         self.selection_changed();
     }
 
-    /// Selects every visible app except protected ones: protection exists to
-    /// keep a bulk selection from reaching them.
-    pub fn select_all_filtered(&mut self) {
+    pub fn selection_state_in(&self, indices: impl Iterator<Item = usize>) -> (bool, bool) {
+        let mut selected = false;
+        let mut unchecked = false;
+        for index in indices {
+            let id = &self.apps[index].id;
+            if self.protected.contains(id) {
+                continue;
+            }
+            if self.selected.contains(id) {
+                selected = true;
+            } else {
+                unchecked = true;
+            }
+            if selected && unchecked {
+                break;
+            }
+        }
+        (selected && !unchecked, selected && unchecked)
+    }
+
+    pub fn set_selection_in(&mut self, indices: &[usize], select: bool) {
         let mut changed = false;
-        for index in &self.filtered_indices {
-            let app = &self.apps[*index];
-            if !self.protected.contains(&app.id) {
-                changed |= self.selected.insert(app.id.clone());
+        for &index in indices {
+            let id = &self.apps[index].id;
+            if !select || !self.protected.contains(id) {
+                changed |= if select {
+                    self.selected.insert(id.clone())
+                } else {
+                    self.selected.remove(id)
+                };
             }
         }
         if changed {
@@ -862,37 +858,15 @@ impl AppListModel {
         }
     }
 
-    /// Header checkbox / Ctrl+A: add every visible selectable row unless all of
-    /// them are already selected, in which case remove only the visible rows.
-    pub fn toggle_select_all_filtered(&mut self) {
-        let selectable_visible = self
-            .filtered_indices
-            .iter()
-            .filter(|index| !self.protected.contains(&self.apps[**index].id))
-            .count();
-        if selectable_visible > 0 && self.selected_visible() >= selectable_visible {
-            self.deselect_visible();
-        } else {
-            self.select_all_filtered();
-        }
+    pub fn select_all_filtered(&mut self) {
+        self.set_selection_in(&self.filtered_indices.clone(), true);
     }
 
-    /// Removes only the visible rows from the selection; off-filter selections stay.
-    pub fn deselect_visible(&mut self) {
-        let visible: Vec<String> = self
-            .filtered_indices
-            .iter()
-            .filter_map(|index| self.apps.get(*index))
-            .filter(|app| self.selected.contains(&app.id))
-            .map(|app| app.id.clone())
-            .collect();
-        if visible.is_empty() {
-            return;
-        }
-        for id in visible {
-            self.selected.remove(&id);
-        }
-        self.selection_changed();
+    pub fn toggle_select_all_filtered(&mut self) {
+        let all = self
+            .selection_state_in(self.filtered_indices.iter().copied())
+            .0;
+        self.set_selection_in(&self.filtered_indices.clone(), !all);
     }
 
     pub fn deselect(&mut self, id: &str) {
@@ -1001,7 +975,7 @@ impl AppListModel {
         self.apps
             .iter()
             .filter(|app| self.selected.contains(&app.id))
-            .filter_map(|app| app.estimated_size_bytes)
+            .filter_map(|app| app.footprint_bytes())
             .sum()
     }
 
@@ -1126,15 +1100,17 @@ impl AppListModel {
     fn rebuild_haystacks(&mut self) {
         // Search now compiles its own matcher; keep only the preformatted
         // display strings that used to share this rebuild point.
-        let size_texts = self
-            .apps
-            .iter()
-            .map(|app| format_size(app.estimated_size_bytes))
-            .collect();
+        let size_texts = self.apps.iter().map(storage_text).collect();
         let date_texts = self
             .apps
             .iter()
-            .map(|app| format_date(app.install_date))
+            .map(|app| {
+                let mut text = format_date(app.install_date);
+                if app.install_date_estimated {
+                    text.insert(0, '~');
+                }
+                text
+            })
             .collect();
         let search_index = self
             .apps
@@ -1144,6 +1120,18 @@ impl AppListModel {
         self.size_texts = size_texts;
         self.date_texts = date_texts;
         self.search_index = search_index;
+    }
+}
+
+fn storage_text(app: &AppEntry) -> String {
+    let text = format_size(app.footprint_bytes());
+    match app.disk_usage {
+        Some(u) if u.partial && app.estimated_size_bytes.is_some_and(|v| v > u.private()) => {
+            format!("~{text}")
+        }
+        Some(u) if u.partial => format!("≥{text}"),
+        None if app.estimated_size_bytes.is_some() => format!("~{text}"),
+        _ => text,
     }
 }
 
@@ -1483,6 +1471,25 @@ mod tests {
         assert!(model.selected.contains("msi"));
         assert!(model.selected.contains("reg"));
         assert_eq!(model.selected_visible(), 2);
+    }
+
+    #[test]
+    fn drive_totals_follow_background_measurements() {
+        let mut model = AppListModel::default();
+        let mut app = app_on_drive("Alpha", 'D');
+        app.estimated_size_bytes = Some(1_000);
+        let id = app.id.clone();
+        model.set_apps(vec![app]);
+        assert_eq!(model.drive_bytes('D'), 1_000);
+        assert!(model.apply_storage(vec![(
+            id,
+            rbu_core::model::DiskUsage {
+                program: 4096,
+                ..Default::default()
+            }
+        )]));
+        assert_eq!(model.drive_bytes('D'), 4096);
+        assert_eq!(model.visible_total_bytes(), 4096);
     }
 
     #[test]
@@ -1894,7 +1901,7 @@ mod tests {
         );
         model.set_apps(vec![sized, app("Unsized")]);
 
-        assert_eq!(model.size_text(0), "1.5 KB");
+        assert_eq!(model.size_text(0), "~1.5 KB");
         assert_eq!(model.date_text(0), "2026-11-13");
         assert_eq!(model.size_text(1), "—");
         assert_eq!(model.date_text(1), "—");
@@ -2467,6 +2474,15 @@ mod tests {
 
     #[test]
     fn background_size_updates_texts_totals_sort_and_preserves_selection() {
+        let measure = |id: &str, program| {
+            vec![(
+                id.to_string(),
+                rbu_core::model::DiskUsage {
+                    program,
+                    ..Default::default()
+                },
+            )]
+        };
         let mut model = AppListModel::default();
         model.set_apps(vec![app("Alpha"), app("Beta")]);
         model.toggle_selection("Alpha");
@@ -2476,7 +2492,7 @@ mod tests {
         assert_eq!(model.size_text(0), "—");
         let before = model.revision;
 
-        assert!(model.apply_estimated_size("Alpha", 2048));
+        assert!(model.apply_storage(measure("Alpha", 2048)));
         assert_eq!(model.size_text(0), format_size(Some(2048)));
         assert!(model.has_sized());
         assert_eq!(model.sized_visible(), 1);
@@ -2485,8 +2501,8 @@ mod tests {
         assert!(model.selected.contains("Alpha"));
         assert_eq!(model.focused.as_deref(), Some("Beta"));
         assert_eq!(model.anchor.as_deref(), Some("Alpha"));
-        assert!(!model.apply_estimated_size("Alpha", 2048));
-        assert!(!model.apply_estimated_size("missing", 10));
+        assert!(!model.apply_storage(measure("Alpha", 2048)));
+        assert!(!model.apply_storage(measure("missing", 10)));
 
         // Sorting by Size re-runs recompute (reorder) without losing selection.
         model.sort = SortSpec {
@@ -2494,7 +2510,7 @@ mod tests {
             ascending: true,
         };
         model.recompute();
-        assert!(model.apply_estimated_size("Beta", 4096));
+        assert!(model.apply_storage(measure("Beta", 4096)));
         assert_eq!(
             model
                 .filtered_indices

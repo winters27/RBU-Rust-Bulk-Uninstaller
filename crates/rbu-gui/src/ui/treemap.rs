@@ -11,6 +11,8 @@ use crate::state::settings::TreemapScale;
 use crate::state::table_prefs::HoverSync;
 use crate::state::view_model::{format_size, source_name, AppListModel};
 use crate::theme;
+use crate::worker::icons::{IconCache, IconRequest};
+use std::sync::mpsc::Sender;
 
 pub const MAX_TILES: usize = 24;
 /// Minimum strip height and default layout unit used by tile math and tests.
@@ -117,7 +119,7 @@ impl TreemapCache {
         let mut summary = TreemapSummary::default();
         for index in &model.filtered_indices {
             let app = &model.apps[*index];
-            let Some(bytes) = app.estimated_size_bytes.filter(|bytes| *bytes > 0) else {
+            let Some(bytes) = app.footprint_bytes().filter(|bytes| *bytes > 0) else {
                 continue;
             };
             if hide_games && is_game(app) {
@@ -184,14 +186,12 @@ impl TreemapCache {
         let font = FontId::new(12.0, theme::semibold_family());
         let mut computed = 0;
         for tile in &mut self.tiles {
-            let width = (tile.rect.width() - 2.0 * INSET).max(0.0);
-            let height = (tile.rect.height() - 2.0 * INSET).max(0.0);
-            // Below these painted sizes `draw_label` shows nothing at all.
-            if width < 54.0 || height < 20.0 {
-                tile.elided_label = tile.label.clone();
+            let layout = TileLayout::new(tile.rect.shrink(INSET), tile.app_id.is_some());
+            if layout.text.width() < 42.0 || layout.text.height() < 16.0 {
+                tile.elided_label.clear();
                 continue;
             }
-            tile.elided_label = elide(ctx, &tile.label, &font, (width - 10.0).max(0.0));
+            tile.elided_label = elide(ctx, &tile.label, &font, layout.text.width());
             computed += 1;
         }
         self.elide_computations = self.elide_computations.saturating_add(computed);
@@ -225,7 +225,7 @@ fn build(
             if hide_games && is_game(app) {
                 return None;
             }
-            let bytes = app.estimated_size_bytes.filter(|bytes| *bytes > 0)?;
+            let bytes = app.footprint_bytes().filter(|bytes| *bytes > 0)?;
             Some(Sized { app, bytes })
         })
         .collect();
@@ -480,6 +480,7 @@ pub fn show(
     hide_games: bool,
     height: f32,
     hover_sync: &mut HoverSync,
+    mut artwork: Option<(&mut IconCache, &Sender<IconRequest>)>,
 ) -> TreemapOutput {
     let mut output = TreemapOutput::default();
     // The table painted the previous frame is the source of truth for this
@@ -705,8 +706,24 @@ pub fn show(
                             );
                         }
 
-                        let foreground = tint.foreground;
-                        draw_label(&painter, inset, &tile.elided_label, tile.bytes, foreground);
+                        let layout = TileLayout::new(inset, tile.app_id.is_some());
+                        if let (Some(icon), Some(id)) = (layout.icon, tile.app_id.as_deref()) {
+                            if let Some((icons, requests)) = artwork.as_mut() {
+                                if !icons.is_known(id) {
+                                    if let Some(app) = model.app(id) {
+                                        icons.request(app, requests);
+                                    }
+                                }
+                                draw_icon(&painter, icon, tile, icons, dark, tint.foreground);
+                            }
+                        }
+                        draw_label(
+                            &painter,
+                            layout.text,
+                            &tile.elided_label,
+                            tile.bytes,
+                            tint.foreground,
+                        );
                     }
 
                     if hovered.is_some() {
@@ -787,27 +804,101 @@ fn chevron(ui: &mut Ui, expanded: bool) -> bool {
     response.on_hover_text(label).clicked()
 }
 
+/// Reserve artwork before text measurement so incoming icons never move labels.
+struct TileLayout {
+    icon: Option<Rect>,
+    text: Rect,
+}
+
+impl TileLayout {
+    fn new(rect: Rect, app: bool) -> Self {
+        let mut text = rect.shrink2(vec2(7.0, 3.0));
+        let mut icon = None;
+        if app && rect.width().min(rect.height()) >= 22.0 {
+            if rect.width() >= 110.0 {
+                let size =
+                    (rect.height() - 8.0).min(if rect.width() >= 175.0 { 36.0 } else { 24.0 });
+                let center = pos2(text.left() + size / 2.0, rect.center().y);
+                icon = Some(Rect::from_center_size(center, Vec2::splat(size)));
+                text.min.x += size + 8.0;
+            } else if rect.height() >= 70.0 && rect.width() >= 60.0 {
+                let size = (rect.height() - 46.0).min(28.0);
+                let top = rect.center().y - (size + 35.0) / 2.0;
+                icon = Some(Rect::from_min_size(
+                    pos2(text.left(), top),
+                    Vec2::splat(size),
+                ));
+                text.min.y = top + size + 3.0;
+                text.max.y = text.min.y + 32.0;
+            } else {
+                let size = (rect.width().min(rect.height()) - 8.0).min(32.0);
+                icon = Some(Rect::from_center_size(rect.center(), Vec2::splat(size)));
+                text = Rect::NOTHING;
+            }
+        }
+        Self { icon, text }
+    }
+}
+
+fn draw_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    tile: &TreemapTile,
+    icons: &IconCache,
+    dark: bool,
+    color: Color32,
+) {
+    let Some(id) = tile.app_id.as_deref() else {
+        return;
+    };
+    if let Some(texture) = icons.texture(id) {
+        if icons.needs_backdrop(id, dark) {
+            painter.rect_filled(rect, 3.0, Color32::from_gray(if dark { 190 } else { 80 }));
+        }
+        painter.image(
+            texture.id(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else if let Some(initial) = tile.label.trim().chars().next() {
+        painter.rect_filled(rect, 5.0, color.gamma_multiply(0.12));
+        painter.with_clip_rect(rect).text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            initial,
+            FontId::new((rect.height() * 0.6).min(18.0), theme::semibold_family()),
+            color,
+        );
+    }
+}
+
 fn draw_label(painter: &egui::Painter, rect: Rect, label: &str, bytes: u64, foreground: Color32) {
-    let width = rect.width();
-    let height = rect.height();
-    if width < 54.0 || height < 20.0 {
+    if label.is_empty() {
         return;
     }
-    let clipped = painter.with_clip_rect(rect.shrink(4.0));
-    let font = FontId::new(12.0, theme::semibold_family());
+    let clipped = painter.with_clip_rect(rect);
+    let size = (rect.height() >= 30.0)
+        .then(|| {
+            clipped.layout_no_wrap(
+                format_size(Some(bytes)),
+                FontId::new(10.5, egui::FontFamily::Monospace),
+                foreground,
+            )
+        })
+        .filter(|galley| galley.size().x <= rect.width());
+    let center = rect.left_center();
     clipped.text(
-        rect.left_top() + vec2(5.0, 4.0),
-        Align2::LEFT_TOP,
+        center - vec2(0.0, if size.is_some() { 7.0 } else { 0.0 }),
+        Align2::LEFT_CENTER,
         label,
-        font,
+        FontId::new(12.0, theme::semibold_family()),
         foreground,
     );
-    if width >= 76.0 && height >= 34.0 {
-        clipped.text(
-            rect.left_top() + vec2(5.0, 19.0),
-            Align2::LEFT_TOP,
-            format_size(Some(bytes)),
-            FontId::new(10.5, egui::FontFamily::Monospace),
+    if let Some(size) = size {
+        clipped.galley(
+            center + vec2(0.0, 8.0 - size.size().y / 2.0),
+            size,
             foreground,
         );
     }
@@ -1335,6 +1426,73 @@ mod tests {
     }
 
     #[test]
+    fn tile_icons_fit_and_never_cover_labels() {
+        for w in [12.0, 22.0, 48.0, 60.0, 109.0, 110.0, 176.0, 800.0] {
+            for h in [12.0, 22.0, 40.0, 70.0, 96.0, 200.0] {
+                let rect = Rect::from_min_size(pos2(3.0, 7.0), vec2(w, h));
+                let layout = TileLayout::new(rect, true);
+                if let Some(icon) = layout.icon {
+                    assert!(rect.contains_rect(icon));
+                    assert!(!layout.text.intersects(icon));
+                } else {
+                    assert!(w.min(h) < 22.0);
+                }
+                assert!(TileLayout::new(rect, false).icon.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn treemap_uses_the_shared_icon_texture_without_duplicate_requests() {
+        use crate::worker::icons::IconResult;
+        let mut model = model_with(&[100_000]);
+        model.apps[0].display_icon = Some(r"C:\Tools\Example.exe".to_owned());
+        let mut cache = TreemapCache::default();
+        let mut icons = IconCache::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = sync_ctx();
+        let mut hover = HoverSync::default();
+        let mut frame = |icons: &mut IconCache| {
+            ctx.run_ui(Default::default(), |ui| {
+                show(
+                    ui,
+                    &model,
+                    &mut cache,
+                    true,
+                    TreemapScale::Linear,
+                    false,
+                    160.0,
+                    &mut hover,
+                    Some((icons, &tx)),
+                );
+            })
+        };
+        let _ = frame(&mut icons);
+        let IconRequest::Load { app_id, key, .. } = rx.try_recv().unwrap() else {
+            panic!("expected artwork")
+        };
+        let _ = frame(&mut icons);
+        icons.handle_result(
+            &ctx,
+            IconResult::Loaded {
+                app_id: app_id.clone(),
+                key,
+                image: rbu_win32::IconImage {
+                    width: 2,
+                    height: 2,
+                    rgba: vec![255; 16],
+                },
+            },
+        );
+        let texture = icons.texture(&app_id).unwrap().id();
+        assert!(frame(&mut icons)
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, Shape::Mesh(mesh) if mesh.texture_id == texture)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn painted_tiles_use_the_cached_elided_label() {
         use crate::state::settings::ThemeSetting;
         use crate::test_support::{paint, texts};
@@ -1355,6 +1513,7 @@ mod tests {
                 false,
                 TREEMAP_DEFAULT_HEIGHT,
                 &mut hover_sync,
+                None,
             );
         });
         let painted = texts(&shapes);
@@ -1414,6 +1573,7 @@ mod tests {
                 false,
                 height,
                 hover,
+                None,
             );
         })
     }
@@ -1588,7 +1748,7 @@ mod tests {
         assert!(painted.iter().any(|(text, _)| text == "Disk Footprint"));
         assert_eq!(HEIGHT_ANIM_ID, "rbu.treemap.height");
         assert_eq!(TREEMAP_MIN_HEIGHT, 96.0);
-        assert_eq!(TREEMAP_DEFAULT_HEIGHT, 112.0);
+        assert_eq!(TREEMAP_DEFAULT_HEIGHT, 160.0);
         assert_eq!(TREEMAP_MAX_HEIGHT, 360.0);
     }
 
@@ -1606,7 +1766,13 @@ mod tests {
                 .len(),
             1
         );
-        assert!(model.apply_estimated_size("app-1", 50_000_000));
+        assert!(model.apply_storage(vec![(
+            "app-1".into(),
+            rbu_core::model::DiskUsage {
+                program: 50_000_000,
+                ..Default::default()
+            }
+        )]));
         assert_eq!(
             cache
                 .tiles(ctx, &model, size, TreemapScale::Linear, false)

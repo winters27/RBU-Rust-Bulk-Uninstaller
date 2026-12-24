@@ -119,6 +119,9 @@ pub struct UninstallArgs {
         value_name = "CONFIDENCE"
     )]
     pub remove_junk: Option<ConfidenceLevel>,
+    /// Include matching application data, which may contain settings and personal files.
+    #[arg(long, requires = "remove_junk")]
+    pub include_app_data: bool,
     #[arg(long)]
     pub restore_point: bool,
     /// Terminate processes that hold an uninstaller open instead of skipping the app.
@@ -354,6 +357,21 @@ mod tests {
     use clap::Parser;
 
     #[test]
+    fn application_data_requires_cleanup_and_explicit_opt_in() {
+        assert!(Cli::try_parse_from(["rbu", "uninstall", "item", "--include-app-data"]).is_err());
+        let cli = Cli::try_parse_from([
+            "rbu",
+            "uninstall",
+            "item",
+            "--remove-junk",
+            "good",
+            "--include-app-data",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command,Command::Uninstall(args) if args.include_app_data));
+    }
+
+    #[test]
     fn parses_phase_four_commands() {
         let cli = Cli::try_parse_from([
             "rbu",
@@ -369,6 +387,7 @@ mod tests {
             Command::Uninstall(args) => {
                 assert_eq!(args.targets, ["app-1"]);
                 assert_eq!(args.remove_junk, Some(ConfidenceLevel::Questionable));
+                assert!(!args.include_app_data);
                 assert!(args.dry_run);
                 assert!(args.json);
             }

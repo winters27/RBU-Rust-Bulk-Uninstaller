@@ -195,7 +195,9 @@ fn sortable_header(
         }
         crate::ui::focus_ring(ui, &response, 4);
         if response
-            .on_hover_text(format!("Sort by {sort_label}"))
+            .on_hover_text(if key==SortKey::Size {
+                "Sort by private disk use, including matched app data and caches. Shared files are excluded. ~ means estimated and ≥ means incomplete.".to_owned()
+            } else {format!("Sort by {sort_label}")})
             .clicked()
         {
             actions.push(RowAction::Sort(key));

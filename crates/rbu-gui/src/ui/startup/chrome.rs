@@ -8,6 +8,7 @@ use crate::ui::toolbar::{rescan_button, sidebar_toggle_button};
 #[derive(Default)]
 pub(super) struct BarOutput {
     pub rescan: bool,
+    pub uninstall: bool,
     pub action: Option<BulkAction>,
     pub restart_as_admin: bool,
     pub toggle_sidebar: bool,
@@ -72,14 +73,17 @@ pub(super) fn warnings(
                     );
                 }
                 for entry in &missing {
-                    ui.label(
-                        RichText::new(format!(
-                            "{}: target not found ({})",
-                            entry.name, entry.command
-                        ))
-                        .size(12.0)
-                        .color(tokens.text),
-                    );
+                    let target = entry
+                        .missing_target
+                        .clone()
+                        .or_else(|| rbu_core::util::exe_path_from_command(&entry.command));
+                    let reason = match target {
+                        Some(path) => {
+                            format!("{}: target not found ({})", entry.name, path.display())
+                        }
+                        None => format!("{}: missing startup command", entry.name),
+                    };
+                    ui.label(RichText::new(reason).size(12.0).color(tokens.text));
                 }
             });
         });
@@ -93,6 +97,7 @@ pub(super) fn toolbar(
     state: &mut StartupUiState,
     plan: &BulkPlan,
     sidebar_collapsed: bool,
+    owner: Option<&str>,
 ) -> BarOutput {
     let mut output = BarOutput::default();
     ui.horizontal(|ui| {
@@ -100,7 +105,7 @@ pub(super) fn toolbar(
         if sidebar_toggle_button(ui, sidebar_collapsed).clicked() {
             output.toggle_sidebar = true;
         }
-        action_cluster(ui, state, plan, &mut output);
+        action_cluster(ui, state, plan, owner, &mut output);
     });
 
     if plan.skipped > 0 {
@@ -113,16 +118,19 @@ fn action_cluster(
     ui: &mut Ui,
     state: &mut StartupUiState,
     plan: &BulkPlan,
+    owner: Option<&str>,
     output: &mut BarOutput,
 ) {
     let selected = state.selection.count();
     let busy = state.busy;
     let blocked = selected > 0 && plan.is_empty();
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let label = if selected > 0 {
-            format!("Delete selected ({selected})")
+        let label = if selected == 1 {
+            "Remove entry".to_owned()
+        } else if selected > 0 {
+            format!("Remove entries ({selected})")
         } else {
-            "Delete selected".to_owned()
+            "Remove entries".to_owned()
         };
         let delete = ui
             .add_enabled_ui(!busy && selected > 0 && !blocked, |ui| {
@@ -132,9 +140,11 @@ fn action_cluster(
         let delete = if blocked {
             delete.on_disabled_hover_text(MACHINE_ELEVATION_REASON)
         } else if selected == 0 {
-            delete.on_disabled_hover_text("Select startup entries to delete")
+            delete.on_disabled_hover_text("Select startup entries to remove")
         } else {
-            delete.on_hover_text("Delete the selected startup entries")
+            delete.on_hover_text(
+                "Review removal of startup entries without running an app uninstaller.",
+            )
         };
         if delete.clicked() {
             output.action = Some(BulkAction::Delete);
@@ -152,6 +162,16 @@ fn action_cluster(
             .clicked()
         {
             output.rescan = true;
+        }
+
+        if let Some(name) = owner {
+            output.uninstall = ui
+                .add_enabled_ui(!busy && !state.loading, |ui| {
+                    secondary_button(ui, "Uninstall app…")
+                })
+                .inner
+                .on_hover_text(format!("Review uninstalling {name}"))
+                .clicked();
         }
 
         // Present only with a selection, mirroring `Export selected` next to the

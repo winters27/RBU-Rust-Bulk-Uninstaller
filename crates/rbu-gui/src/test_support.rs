@@ -13,6 +13,16 @@ pub(crate) fn paint(
     width: f32,
     height: f32,
     theme: ThemeSetting,
+    build: impl FnMut(&mut egui::Ui),
+) -> Vec<egui::epaint::ClippedShape> {
+    paint_at_scale(width, height, theme, 1.0, build)
+}
+
+pub(crate) fn paint_at_scale(
+    width: f32,
+    height: f32,
+    theme: ThemeSetting,
+    scale: f32,
     mut build: impl FnMut(&mut egui::Ui),
 ) -> Vec<egui::epaint::ClippedShape> {
     let ctx = egui::Context::default();
@@ -29,13 +39,18 @@ pub(crate) fn paint(
     ctx.set_style_of(active, style);
     let mut output = None;
     for _ in 0..2 {
-        let input = egui::RawInput {
+        let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(width, height),
             )),
             ..Default::default()
         };
+        input
+            .viewports
+            .entry(input.viewport_id)
+            .or_default()
+            .native_pixels_per_point = Some(scale);
         output = Some(ctx.run_ui(input, &mut build));
     }
     output.expect("two passes paint the view").shapes

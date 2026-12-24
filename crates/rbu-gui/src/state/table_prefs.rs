@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub enum GroupBy {
     #[default]
     None,
+    Recent,
     Source,
     Publisher,
     Certificate,
@@ -17,8 +18,9 @@ pub enum GroupBy {
 }
 
 impl GroupBy {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::None,
+        Self::Recent,
         Self::Source,
         Self::Publisher,
         Self::Certificate,
@@ -29,6 +31,7 @@ impl GroupBy {
     pub fn label(self) -> &'static str {
         match self {
             Self::None => "None",
+            Self::Recent => "New programs",
             Self::Source => "Source",
             Self::Publisher => "Publisher",
             Self::Certificate => "Certificate",

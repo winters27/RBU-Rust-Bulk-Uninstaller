@@ -87,6 +87,9 @@ pub enum StartupAction {
     GoToApp {
         app_id: String,
     },
+    UninstallApp {
+        app_id: String,
+    },
     /// Put a bulk-action summary in the status bar.
     Status(String),
     /// Relaunch RBU elevated so machine-wide entries become reachable.
@@ -415,6 +418,31 @@ fn send_startup_toggle(
     }
 }
 
+fn uninstall_label(name: &str) -> String {
+    if name.chars().count() <= 20 {
+        format!("Uninstall {name}…")
+    } else {
+        "Uninstall app…".to_owned()
+    }
+}
+
+/// Only offer review for a verified file under one unambiguous install root.
+/// A startup name or a launcher argument alone never identifies an app.
+fn uninstall_owner<'a>(
+    entry: &StartupEntry,
+    model: &'a AppListModel,
+) -> Option<&'a rbu_core::AppEntry> {
+    let path = entry.launch_path.as_ref()?;
+    if entry.missing_target.is_some() || entry.is_shared_host(path) {
+        return None;
+    }
+    let (id, _) = model.install_owners().unique_owner_of(path)?;
+    model.app(id).filter(|app| {
+        !model.is_protected(id)
+            && (app.uninstaller_command().is_some() || app.source == rbu_core::AppSource::AppX)
+    })
+}
+
 /// The Startup tab: the unified command bar, the table card, and the docked
 /// Inspector's target.
 pub fn show(
@@ -435,7 +463,27 @@ pub fn show(
     state.prune_focus();
 
     let plan = state.bulk_plan(elevated);
-    let bar = chrome::toolbar(ui, state, &plan, context.sidebar_collapsed);
+    let owner = if state.selection.count() == 1 {
+        state
+            .entries()
+            .iter()
+            .find(|e| state.selection.contains(&e.id))
+            .and_then(|entry| uninstall_owner(entry, context.model))
+    } else {
+        None
+    };
+    let bar = chrome::toolbar(
+        ui,
+        state,
+        &plan,
+        context.sidebar_collapsed,
+        owner.map(|app| app.display_name.as_str()),
+    );
+    if let Some(app) = owner.filter(|_| bar.uninstall) {
+        actions.push(StartupAction::UninstallApp {
+            app_id: app.id.clone(),
+        });
+    }
     if bar.rescan && !state.busy {
         send_startup_load(state, context.commands);
     }
@@ -698,6 +746,7 @@ mod tests {
     /// command and nothing owns the rest.
     fn app_model() -> AppListModel {
         let mut spotify = AppEntry::new("Spotify", "app:spotify", AppSource::Registry);
+        spotify.uninstall_string = Some("uninstall.exe".into());
         spotify.install_location = Some(PathBuf::from(r"C:\__rbu_missing__\Spotify"));
         let mut model = AppListModel::default();
         model.set_apps(vec![spotify]);
@@ -1057,7 +1106,7 @@ mod tests {
                 "{theme_setting:?} still paints the old header: {:?}",
                 painted.labels
             );
-            for expected in ["Rescan", "Delete selected"] {
+            for expected in ["Rescan", "Remove entries"] {
                 assert!(
                     painted.labels.iter().any(|label| label == expected),
                     "{theme_setting:?} does not paint the command bar {expected:?}: {:?}",
@@ -1178,7 +1227,7 @@ mod tests {
             select_first(&mut state, 2);
             let painted = painted(960.0, 600.0, theme_setting, state);
             for expected in [
-                "Delete selected (2)",
+                "Remove entries (2)",
                 "Enable",
                 "Disable",
                 "Restart as admin",
@@ -1328,7 +1377,7 @@ mod tests {
     fn deleting_the_selection_asks_the_confirmation_for_permitted_rows_only() {
         let mut harness = Harness::new(state(), ThemeSetting::Light, false);
         let ids = select_first(&mut harness.state, 2);
-        harness.click("Delete selected (2)", 0);
+        harness.click("Remove entries (2)", 0);
         // OneDrive is machine-wide, so an unelevated RBU asks for Spotify alone.
         assert_eq!(
             harness.state.delete_targets,
@@ -1344,6 +1393,52 @@ mod tests {
         let painted = painted(960.0, 600.0, ThemeSetting::Dark, state);
         assert_eq!(painted.rows, 0);
         assert!(painted.escaped.is_empty());
+    }
+
+    #[test]
+    fn startup_uninstall_requires_a_unique_verified_owner() {
+        let mut state = state();
+        let entry = &mut state.listing.as_mut().unwrap().entries[0];
+        let mut model = app_model();
+        assert!(super::uninstall_owner(entry, &model).is_none());
+        entry.launch_path = Some(r"C:\__rbu_missing__\Spotify\Spotify.exe".into());
+        let app_path = entry.launch_path.clone();
+        entry.launch_path = Some(r"C:\__rbu_missing__\Spotify\pwsh.exe".into());
+        assert!(super::uninstall_owner(entry, &model).is_none());
+        entry.launch_path = app_path;
+        let id = super::uninstall_owner(entry, &model).unwrap().id.clone();
+        model.toggle_protected(&id);
+        assert!(super::uninstall_owner(entry, &model).is_none());
+        let mut duplicate = model.apps[0].clone();
+        duplicate.id = "second".into();
+        model.toggle_protected(&id);
+        model.set_apps(vec![model.apps[0].clone(), duplicate]);
+        assert!(super::uninstall_owner(entry, &model).is_none());
+        let mut harness = Harness::new(state, ThemeSetting::Dark, false);
+        select_first(&mut harness.state, 1);
+        let docked = harness.paint(560., 620.);
+        assert!(docked.escaped.is_empty(), "{:?}", docked.escaped);
+        assert!(docked.labels.iter().any(|label| label == "Uninstall app…"));
+        harness.click("Uninstall app…", 0);
+        assert!(
+            matches!(&harness.actions[..], [StartupAction::UninstallApp {app_id}] if app_id == &id)
+        );
+        assert!(harness.commands().is_empty());
+    }
+
+    #[test]
+    fn startup_missing_target_is_visible_and_only_the_entry_is_removable() {
+        let mut state = state();
+        let entry = &mut state.listing.as_mut().unwrap().entries[0];
+        entry.missing_target = Some(r"C:\Missing.exe".into());
+        select_first(&mut state, 1);
+        let mut harness = Harness::new(state, ThemeSetting::Light, false);
+        let painted = harness.paint(960., 600.);
+        assert!(painted.labels.iter().any(|text| text == "Target missing"));
+        assert!(!painted.labels.iter().any(|text| text == "Uninstall app…"));
+        harness.click("Remove entry", 0);
+        assert_eq!(harness.state.delete_targets.len(), 1);
+        assert!(harness.commands().is_empty());
     }
 
     #[test]
@@ -1486,7 +1581,7 @@ mod tests {
             .iter()
             .any(|label| label == "Search startup entries…"));
         let rescan = text_tops(&narrow.shapes, "Rescan");
-        let delete = text_tops(&narrow.shapes, "Delete selected");
+        let delete = text_tops(&narrow.shapes, "Remove entries");
         assert!(!rescan.is_empty() && !delete.is_empty());
         assert!(
             (rescan[0] - delete[0]).abs() < 6.0,
@@ -1940,12 +2035,13 @@ mod tests {
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx);
         let (commands, sent) = mpsc::channel();
-        click_delete_confirm(&ctx, &mut state, &commands, "Delete 2");
+        click_delete_confirm(&ctx, &mut state, &commands, "Remove 2");
         let sent_commands: Vec<GuiCommand> = sent.try_iter().collect();
         match sent_commands.as_slice() {
-            [GuiCommand::DeleteStartupBatch { ids: sent_ids }] => {
+            [GuiCommand::DeleteStartupBatch { entries }] => {
+                let sent_ids: Vec<_> = entries.iter().map(|entry| entry.id.clone()).collect();
                 assert_eq!(
-                    sent_ids, &ids,
+                    sent_ids, ids,
                     "one batch command covers every confirmed target"
                 );
             }
@@ -1965,7 +2061,7 @@ mod tests {
         theme::install_fonts(&ctx);
         let (commands, sent) = mpsc::channel();
         drop(sent);
-        click_delete_confirm(&ctx, &mut state, &commands, "Delete 2");
+        click_delete_confirm(&ctx, &mut state, &commands, "Remove 2");
         assert!(!state.busy);
         assert!(!state.batch_pending);
         assert!(state.delete_targets.is_empty());
@@ -2013,7 +2109,7 @@ mod tests {
         }
         let title = crate::test_support::texts(&shapes)
             .into_iter()
-            .find(|(text, _)| text == "Delete 2 startup entries?")
+            .find(|(text, _)| text == "Remove 2 startup entries?")
             .expect("confirmation title painted");
         assert!(
             title.1.height() > 16.0,

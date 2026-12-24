@@ -111,6 +111,7 @@ fn read_product(
         .map(PathBuf::from);
     let install_date = product_info(code_ptr, sid_ptr, context, w!("InstallDate"))
         .and_then(|date| parse_install_date(&date));
+    let display_icon = product_info(code_ptr, sid_ptr, context, w!("ProductIcon"));
 
     MsiProduct {
         product_code: product_code.to_string(),
@@ -119,6 +120,7 @@ fn read_product(
         version,
         install_location,
         install_date,
+        display_icon,
         is_system_component: name.is_none() || system_components.contains(product_code),
     }
 }

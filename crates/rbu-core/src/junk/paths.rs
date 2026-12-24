@@ -32,7 +32,7 @@ pub(super) fn collect(
     // against that snapshot in memory. Re-reading AppData, Start Menu/Desktop
     // shortcuts, task XML and the four Software roots per app made this scan
     // O(apps x system) in both I/O and COM calls.
-    let appdata = AppDataSnapshot::capture(fs, paths);
+    let appdata = AppDataSnapshot::capture(fs, paths, failures);
     let shortcuts = ShortcutSnapshot::capture(fs, shortcuts, paths);
     let tasks = if apps.iter().any(|app| app.install_location.is_some()) {
         TaskSnapshot::capture(fs, paths)
@@ -68,7 +68,14 @@ pub(super) fn collect(
                 }
             }
         }
-        collect_appdata(&appdata, app, app_index, &mut appdata_children, &mut found);
+        collect_appdata(
+            &appdata,
+            app,
+            app_index,
+            &mut appdata_children,
+            &mut found,
+            failures,
+        );
         collect_shortcuts(&shortcuts, app, app_index, failures, &mut found);
         collect_tasks(&tasks, app, app_index, &mut found);
     }
@@ -86,7 +93,11 @@ struct AppDataSnapshot<'a> {
 }
 
 impl<'a> AppDataSnapshot<'a> {
-    fn capture(fs: &'a dyn FileSystem, paths: &SystemPaths) -> Self {
+    fn capture(
+        fs: &'a dyn FileSystem,
+        paths: &SystemPaths,
+        failures: &mut Vec<JunkFailure>,
+    ) -> Self {
         let roots: Vec<PathBuf> = [
             paths.appdata.as_ref(),
             paths.local_appdata.as_ref(),
@@ -95,6 +106,7 @@ impl<'a> AppDataSnapshot<'a> {
         .into_iter()
         .flatten()
         .cloned()
+        .chain(paths.local_low())
         .chain(
             paths
                 .local_appdata
@@ -105,7 +117,7 @@ impl<'a> AppDataSnapshot<'a> {
         let roots = roots
             .into_iter()
             .map(|root| AppDataRoot {
-                dirs: child_dirs(fs, &root),
+                dirs: child_dirs(fs, &root, failures),
             })
             .collect();
         Self { fs, roots }
@@ -113,9 +125,31 @@ impl<'a> AppDataSnapshot<'a> {
 }
 
 /// Direct child directories with their normalized leaf names.
-fn child_dirs(fs: &dyn FileSystem, root: &Path) -> Vec<(PathBuf, String)> {
-    fs.read_dir(root)
-        .unwrap_or_default()
+pub(super) fn child_dirs(
+    fs: &dyn FileSystem,
+    root: &Path,
+    failures: &mut Vec<JunkFailure>,
+) -> Vec<(PathBuf, String)> {
+    if fs.is_reparse_point(root) {
+        failures.push(JunkFailure {
+            label: root.display().to_string(),
+            message: "Skipped a redirected folder.".into(),
+        });
+        return Vec::new();
+    }
+    let entries = match fs.read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                failures.push(JunkFailure {
+                    label: root.display().to_string(),
+                    message: error.to_string(),
+                });
+            }
+            return Vec::new();
+        }
+    };
+    entries
         .into_iter()
         .filter(|entry| entry.is_dir)
         .filter_map(|entry| {
@@ -131,6 +165,7 @@ fn collect_appdata(
     app_index: usize,
     publisher_children: &mut HashMap<PathBuf, Vec<(PathBuf, String)>>,
     found: &mut Vec<ScannedPath>,
+    failures: &mut Vec<JunkFailure>,
 ) {
     let variants = name_variants(app);
     // `variants` also contains the bare publisher, so it alone cannot tell an
@@ -157,13 +192,14 @@ fn collect_appdata(
                 // matches, and only once even when several apps share it.
                 let children = publisher_children
                     .entry(path.clone())
-                    .or_insert_with(|| child_dirs(snapshot.fs, path));
+                    .or_insert_with(|| child_dirs(snapshot.fs, path, failures));
                 // Empty means no entries at all: loose files count too, and
                 // an unreadable folder is treated as not empty.
-                let is_empty = snapshot
-                    .fs
-                    .read_dir(path)
-                    .is_ok_and(|entries| entries.is_empty());
+                let is_empty = !snapshot.fs.is_reparse_point(path)
+                    && snapshot
+                        .fs
+                        .read_dir(path)
+                        .is_ok_and(|entries| entries.is_empty());
                 if is_empty {
                     found.push(ScannedPath {
                         app_index,
@@ -533,10 +569,17 @@ mod tests {
                 appdata.join("Acme").join("Acme Editor").join("cache.bin"),
                 b"x",
             );
-        let snapshot = AppDataSnapshot::capture(&fs, &paths);
+        let snapshot = AppDataSnapshot::capture(&fs, &paths, &mut Vec::new());
         let mut children = HashMap::new();
         let mut found = Vec::new();
-        collect_appdata(&snapshot, &app, 0, &mut children, &mut found);
+        collect_appdata(
+            &snapshot,
+            &app,
+            0,
+            &mut children,
+            &mut found,
+            &mut Vec::new(),
+        );
         let names: Vec<_> = found
             .iter()
             .map(|candidate| {
@@ -559,10 +602,17 @@ mod tests {
         let appdata = paths.appdata.clone().unwrap();
         let publisher_dir = appdata.join("Acme");
         let fs = InMemoryFileSystem::new().with_file(publisher_dir.join("loose.txt"), b"x");
-        let snapshot = AppDataSnapshot::capture(&fs, &paths);
+        let snapshot = AppDataSnapshot::capture(&fs, &paths, &mut Vec::new());
         let mut children = HashMap::new();
         let mut found = Vec::new();
-        collect_appdata(&snapshot, &app, 0, &mut children, &mut found);
+        collect_appdata(
+            &snapshot,
+            &app,
+            0,
+            &mut children,
+            &mut found,
+            &mut Vec::new(),
+        );
         assert!(
             !found.iter().any(|candidate| {
                 candidate.path == publisher_dir && candidate.kind == JunkKind::PublisherDirectory
@@ -594,10 +644,17 @@ mod tests {
         let appdata = paths.appdata.clone().unwrap();
         let app_dir = appdata.join("Spotify");
         let fs = InMemoryFileSystem::new().with_file(app_dir.join("data.bin"), b"x");
-        let snapshot = AppDataSnapshot::capture(&fs, &paths);
+        let snapshot = AppDataSnapshot::capture(&fs, &paths, &mut Vec::new());
         let mut children = HashMap::new();
         let mut found = Vec::new();
-        collect_appdata(&snapshot, &named, 0, &mut children, &mut found);
+        collect_appdata(
+            &snapshot,
+            &named,
+            0,
+            &mut children,
+            &mut found,
+            &mut Vec::new(),
+        );
         assert!(
             found.iter().any(|candidate| {
                 candidate.path == app_dir && candidate.kind == JunkKind::AppDataDirectory
@@ -629,10 +686,17 @@ mod tests {
         let container = appdata.join("Acme");
         let child = container.join("Acme Editor");
         let fs = InMemoryFileSystem::new().with_file(child.join("cache.bin"), b"x");
-        let snapshot = AppDataSnapshot::capture(&fs, &paths);
+        let snapshot = AppDataSnapshot::capture(&fs, &paths, &mut Vec::new());
         let mut children = HashMap::new();
         let mut found = Vec::new();
-        collect_appdata(&snapshot, &app, 0, &mut children, &mut found);
+        collect_appdata(
+            &snapshot,
+            &app,
+            0,
+            &mut children,
+            &mut found,
+            &mut Vec::new(),
+        );
         assert!(
             !found.iter().any(|candidate| candidate.path == container),
             "a publisher container must not be emitted itself: {found:?}",
@@ -662,10 +726,17 @@ mod tests {
         let programs = paths.local_appdata.as_ref().unwrap().join("Programs");
         let fs = InMemoryFileSystem::new()
             .with_file(programs.join("Acme Editor").join("app.exe"), b"exe");
-        let snapshot = AppDataSnapshot::capture(&fs, &paths);
+        let snapshot = AppDataSnapshot::capture(&fs, &paths, &mut Vec::new());
         let mut children = HashMap::new();
         let mut found = Vec::new();
-        collect_appdata(&snapshot, &app, 0, &mut children, &mut found);
+        collect_appdata(
+            &snapshot,
+            &app,
+            0,
+            &mut children,
+            &mut found,
+            &mut Vec::new(),
+        );
         assert!(found
             .iter()
             .any(|candidate| candidate.path == programs.join("Acme Editor")));

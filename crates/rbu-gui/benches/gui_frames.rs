@@ -295,6 +295,7 @@ impl Frame {
                             hide_games,
                             treemap::TREEMAP_DEFAULT_HEIGHT,
                             &mut hover_sync,
+                            None,
                         );
                     }
                 });

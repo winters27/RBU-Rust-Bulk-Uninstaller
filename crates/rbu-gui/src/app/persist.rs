@@ -46,6 +46,19 @@ impl RbuApp {
     /// Tracks the live window rectangle so the next launch restores it. Minimized
     /// frames report ~-32000 on Windows, so they never reach the saved rect.
     pub(super) fn track_window(&mut self, ctx: &egui::Context) {
+        // Windows can create the window on a display with a different DPI than the saved one.
+        if ctx.cumulative_frame_nr() == 0 {
+            if let Some(saved) = self.window {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                    saved.launch_position(ctx.pixels_per_point()),
+                ));
+                if saved.maximized {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                }
+                ctx.request_repaint();
+                return;
+            }
+        }
         let (outer, inner, maximized, minimized) = ctx.input(|input| {
             let viewport = input.viewport();
             (
@@ -61,6 +74,7 @@ impl RbuApp {
         let mut placement = self.window.unwrap_or_default();
         if !maximized {
             if let (Some(outer), Some(inner)) = (outer, inner) {
+                placement.native_scale = ctx.native_pixels_per_point();
                 placement.x = outer.min.x;
                 placement.y = outer.min.y;
                 placement.width = inner.width();

@@ -190,6 +190,7 @@ impl GuiRuntime {
         // The engine only consults it when the caller opted in, so a default
         // run still never touches the reboot path.
         .with_reboot_deleter(deleter)
+        .with_task_folders(Arc::new(rbu_win32::startup::Win32TaskFolders))
     }
 
     pub fn backup_root(&self) -> Option<PathBuf> {

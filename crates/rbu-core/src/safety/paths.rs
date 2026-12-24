@@ -51,9 +51,50 @@ const PROTECTED_PROGRAM_CHILDREN: &[&str] = &[
     "windowsapps",
 ];
 
+pub(crate) fn shared_data_name(name: &str) -> bool {
+    const SHARED_DATA: &[&str] = &[
+        "packages",
+        "programs",
+        "microsoft",
+        "temp",
+        "application data",
+        "common files",
+        "windows",
+        "cache",
+        "local",
+        "roaming",
+        "locallow",
+        "appdata",
+        "virtualstore",
+        "connecteddevicesplatform",
+        "crashdumps",
+        "nvidia",
+        "google",
+        "apple",
+        "mozilla",
+        "adobe",
+        "intel",
+        "amd",
+        "shared",
+        "publishers",
+        "comms",
+        "d3dscache",
+        "peerdistrepub",
+        "placeholdertilelogofolder",
+        "wsl",
+        "npm",
+        "npm-cache",
+        "nuget",
+        "pip",
+        "apple computer",
+    ];
+    SHARED_DATA.contains(&name)
+}
+
 /// Pre-normalized deny list. Built once per `SafetyEngine`.
 pub struct PathProtection {
     critical: Vec<(PathBuf, String)>,
+    app_data_roots: Vec<String>,
     program_roots: Vec<String>,
     /// `<program root>\<protected child>` for every pair, built once so a scan
     /// does not allocate a temporary string per candidate.
@@ -74,6 +115,7 @@ impl PathProtection {
             paths.common_program_files_x86.clone(),
             paths.program_data.clone(),
             paths.local_appdata.clone(),
+            paths.local_low(),
             paths.appdata.clone(),
             paths.user_profile.clone(),
             paths.public_root.clone(),
@@ -171,6 +213,15 @@ impl PathProtection {
 
         Self {
             critical,
+            app_data_roots: [
+                paths.appdata.as_ref(),
+                paths.local_appdata.as_ref(),
+                paths.local_low().as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|p| normalize_path_key(p))
+            .collect(),
             program_roots,
             program_children,
             windows,
@@ -209,6 +260,11 @@ impl PathProtection {
         }
 
         if let Some((parent, child)) = key.rsplit_once('\\') {
+            if self.app_data_roots.iter().any(|root| root == parent) && shared_data_name(child) {
+                return Some(
+                    "Shared AppData folder used by Windows or multiple applications.".into(),
+                );
+            }
             if self.program_roots.iter().any(|root| root == parent)
                 && PROTECTED_PROGRAM_CHILDREN.contains(&child)
             {

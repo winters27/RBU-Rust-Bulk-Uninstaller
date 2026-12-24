@@ -29,6 +29,16 @@ impl ScreenRect {
         }
     }
 
+    pub fn in_points(self, scale: f32) -> Self {
+        let point = |v: i32| (v as f32 / scale).round() as i32;
+        Self {
+            left: point(self.left),
+            top: point(self.top),
+            right: point(self.right),
+            bottom: point(self.bottom),
+        }
+    }
+
     /// Non-negative width; a reversed rectangle reports 0.
     #[must_use]
     pub fn width(&self) -> i32 {
@@ -58,6 +68,27 @@ pub fn rect_is_on_any_monitor(rect: ScreenRect) -> bool {
     // MonitorFromRect only reads through the pointer without retaining it.
     let monitor = unsafe { MonitorFromRect(std::ptr::addr_of!(raw), MONITOR_DEFAULTTONULL) };
     !monitor.is_invalid()
+}
+
+/// Effective pixels per layout point on the display containing the largest part of the window.
+pub fn scale_for_rect(rect: ScreenRect) -> Option<f32> {
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let raw = RECT {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    };
+    // SAFETY: MonitorFromRect only reads raw. Both DPI outputs are writable locals.
+    unsafe {
+        let monitor = MonitorFromRect(&raw, MONITOR_DEFAULTTONULL);
+        if monitor.is_invalid() {
+            return None;
+        }
+        let (mut x, mut y) = (0, 0);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y).ok()?;
+        (x > 0).then_some(x as f32 / 96.0)
+    }
 }
 
 /// The work area (monitor rectangle minus taskbar/docked bars) of the

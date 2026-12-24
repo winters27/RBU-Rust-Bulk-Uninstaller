@@ -75,6 +75,8 @@ impl AppProvider for ChocolateyAppProvider {
             );
             app.publisher = xml_tag(&contents, "authors");
             app.version = xml_tag(&contents, "version");
+            app.install_date = self.fs.created_date(&entry.path);
+            app.install_date_estimated = app.install_date.is_some();
             app.install_location = Some(entry.path);
             let command = choco_uninstall_command(&package_id);
             app.uninstall_string = command.clone();

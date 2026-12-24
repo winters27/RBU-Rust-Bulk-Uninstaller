@@ -49,10 +49,12 @@ impl RbuApp {
                     }
                 }
                 RowAction::SelectAllFiltered => {
-                    self.model.select_all_filtered();
+                    let leaves = self.visible_leaf_indices();
+                    self.model.set_selection_in(&leaves, true);
                 }
                 RowAction::DeselectVisible => {
-                    self.model.deselect_visible();
+                    let leaves = self.visible_leaf_indices();
+                    self.model.set_selection_in(&leaves, false);
                 }
                 RowAction::Focus(id) => {
                     // Clicking a row hands the keyboard back to the table, so the

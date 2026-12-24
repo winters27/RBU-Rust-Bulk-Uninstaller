@@ -277,6 +277,286 @@ fn fixture() -> (
 }
 
 #[test]
+fn leftover_scan_counts_nested_files_and_keeps_personal_data_opt_in() {
+    let (_temp, paths, app, fs, registry, shortcuts, install) = fixture();
+    let low = paths
+        .user_profile
+        .as_ref()
+        .unwrap()
+        .join(r"AppData\LocalLow\Acme Editor");
+    for root in [&low, &install] {
+        let folder = root.join("cache").join("nested");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("state.bin"), b"cache").unwrap();
+    }
+    let scanner = JunkScanner::new(fs, registry, shortcuts, paths);
+    let report = scanner.scan(&[app], &[]);
+    let candidate = |path: &Path| {
+        report
+            .candidates
+            .iter()
+            .find(|c| c.path.as_deref() == Some(path))
+            .unwrap()
+    };
+    assert_eq!(candidate(&install).file_count, Some(2));
+    assert_eq!(candidate(&low).file_count, Some(1));
+    assert!(!candidate(&low).selected_by_default);
+    assert!(low.join(r"cache\nested\state.bin").is_file());
+    assert!(report.candidates.iter().any(|c| c.kind.is_registry()));
+}
+
+#[test]
+fn saved_data_stays_opt_in_across_duplicate_roots_and_unattended_cleanup() {
+    let (_temp, paths, mut app, fs, registry, shortcuts, _) = fixture();
+    let low = paths
+        .user_profile
+        .as_ref()
+        .unwrap()
+        .join(r"AppData\LocalLow\Acme Editor");
+    let roaming = paths.appdata.as_ref().unwrap().join("Acme Editor");
+    std::fs::create_dir_all(&low).unwrap();
+    std::fs::write(low.join("save.bin"), b"save").unwrap();
+    app.install_location = Some(low.clone());
+    let scanner = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone());
+    let report = scanner.scan(std::slice::from_ref(&app), &[]);
+    let selected: Vec<_> = report
+        .candidates
+        .into_iter()
+        .filter(|c| c.path.as_ref().is_some_and(|p| p == &low || p == &roaming))
+        .collect();
+    assert_eq!(selected.len(), 2);
+    assert!(selected
+        .iter()
+        .all(|c| c.requires_review && !c.selected_by_default));
+    let remover = Arc::new(TestRemover::default());
+    let engine = CleanupEngine::new(
+        fs,
+        registry,
+        Arc::new(TestRegistryWriter::default()),
+        remover.clone(),
+        Arc::new(MemoryWriter::default()),
+        paths,
+        CleanupOptions::default(),
+    );
+    let results = engine.run(&selected, &[app], &[]);
+    assert_eq!(results.results.len(), 2);
+    assert!(remover.removed.lock().unwrap().is_empty());
+    assert!(low.join("save.bin").exists());
+    assert!(roaming.join("settings.bin").exists());
+}
+
+#[test]
+fn checked_branches_leave_unchecked_siblings_and_ancestors_intact() {
+    use rbu_core::junk::{FolderSelection, Mark};
+    let (_temp, paths, app, fs, registry, shortcuts, _) = fixture();
+    let root = paths.appdata.as_ref().unwrap().join("Acme Editor");
+    let nested = root.join("profile");
+    let logs = nested.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("old.log"), b"log").unwrap();
+    std::fs::write(nested.join("keep.bin"), b"mine").unwrap();
+    std::fs::write(nested.join("remove.bin"), b"junk").unwrap();
+    let scanner = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone());
+    let apps = [app];
+    let candidate = scanner
+        .scan(&apps, &[])
+        .candidates
+        .into_iter()
+        .find(|c| c.path.as_ref() == Some(&root))
+        .unwrap();
+    let tree = candidate.contents.clone().unwrap();
+    let pos = |name: &str| tree.entries.iter().position(|e| e.name == name).unwrap();
+    let mut pick = FolderSelection::new(tree.clone(), true);
+    pick.toggle(pos("profile"));
+    assert_eq!(pick.mark(pos("old.log")), Mark::None);
+    pick.toggle(pos("profile"));
+    pick.toggle(pos("keep.bin"));
+    assert_eq!(pick.mark(pos("profile")), Mark::Mixed);
+    let partial: std::collections::BTreeMap<_, _> = [(
+        candidate.id.clone(),
+        rbu_core::junk::CleanupChoice::Only(pick),
+    )]
+    .into();
+    let candidates = [candidate];
+    let remover = Arc::new(TestRemover::default());
+    let make = |reboot, remove: Arc<dyn FileRemover>| {
+        CleanupEngine::new(
+            fs.clone(),
+            registry.clone(),
+            Arc::new(TestRegistryWriter::default()),
+            remove,
+            Arc::new(MemoryWriter::default()),
+            paths.clone(),
+            CleanupOptions {
+                reviewed_user_data: true,
+                delete_on_reboot: reboot,
+                ..CleanupOptions::default()
+            },
+        )
+    };
+    let mut overlap = candidates[0].clone();
+    overlap.id = "nested".into();
+    overlap.path = Some(nested.clone());
+    let overlapping = [candidates[0].clone(), overlap];
+    let mut both: std::collections::BTreeMap<_, _> = partial.clone();
+    both.insert("nested".to_owned(), rbu_core::junk::CleanupChoice::Whole);
+    let refused = make(false, remover.clone()).run_reviewed(&overlapping, &apps, &[], &both);
+    assert_eq!(refused.results.len(), 2);
+    assert!(refused
+        .results
+        .iter()
+        .all(|r| r.status == CleanupStatus::Skipped && r.message.contains("contains")));
+    let outer = [(
+        candidates[0].id.clone(),
+        rbu_core::junk::CleanupChoice::Whole,
+    )]
+    .into();
+    let refused = make(false, remover.clone()).run_reviewed(&overlapping, &apps, &[], &outer);
+    assert_eq!(refused.results[0].status, CleanupStatus::Skipped);
+    let reboot = make(true, remover.clone()).run_reviewed(&candidates, &apps, &[], &partial);
+    assert_eq!(reboot.results[0].status, CleanupStatus::Skipped);
+    let locked = make(false, Arc::new(LockedRemover { code: 32 })).run_reviewed(
+        &candidates,
+        &apps,
+        &[],
+        &partial,
+    );
+    assert!(locked.locked_paths.is_empty());
+    assert!(
+        locked
+            .results
+            .iter()
+            .all(|r| r.status == CleanupStatus::Failed),
+        "{locked:?}"
+    );
+    assert!(remover.removed.lock().unwrap().is_empty());
+    let result = make(false, remover.clone()).run_reviewed(&candidates, &apps, &[], &partial);
+    assert!(
+        result
+            .results
+            .iter()
+            .all(|r| r.status == CleanupStatus::Recycled),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read(nested.join("keep.bin")).unwrap(), b"mine");
+    assert!(!nested.join("remove.bin").exists());
+    assert!(!logs.exists());
+    assert!(!root.join("settings.bin").exists());
+    let requests = remover.removed.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests
+        .iter()
+        .all(|(p, mode)| p != &root && p != &nested && *mode == DeleteMode::RecycleBin));
+}
+
+#[test]
+fn nested_whole_folders_recycle_once_and_refuse_a_changed_parent() {
+    use rbu_core::junk::CleanupChoice;
+    for changed in [false, true] {
+        let (_temp, paths, app, fs, registry, shortcuts, _) = fixture();
+        let root = paths.appdata.as_ref().unwrap().join("Acme Editor");
+        let child = root.join("Acme Editor");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("app.exe"), b"exe").unwrap();
+        let mut inner_app = app.clone();
+        inner_app.install_location = Some(child.clone());
+        let apps = [inner_app];
+        let scanner = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone());
+        let candidates: Vec<_> = scanner
+            .scan(&apps, &[])
+            .candidates
+            .into_iter()
+            .filter(|c| c.path.as_ref().is_some_and(|p| p == &root || p == &child))
+            .collect();
+        assert_eq!(candidates.len(), 2);
+        let choices = candidates
+            .iter()
+            .map(|c| (c.id.clone(), CleanupChoice::Whole))
+            .collect();
+        let remover = Arc::new(TestRemover::default());
+        let engine = CleanupEngine::new(
+            fs,
+            registry,
+            Arc::new(TestRegistryWriter::default()),
+            remover.clone(),
+            Arc::new(MemoryWriter::default()),
+            paths,
+            CleanupOptions {
+                reviewed_user_data: true,
+                ..CleanupOptions::default()
+            },
+        );
+        if changed {
+            std::fs::write(root.join("new.txt"), b"keep").unwrap();
+        }
+        let report = engine.run_reviewed(&candidates, &apps, &[], &choices);
+        let calls = remover.removed.lock().unwrap();
+        if changed {
+            assert!(calls.is_empty());
+            assert!(root.join("new.txt").exists() && child.exists());
+        } else {
+            assert_eq!(*calls, vec![(root, DeleteMode::RecycleBin)], "{report:?}");
+            assert_eq!(report.results.len(), 1);
+            assert!(report.results[0].display.contains("including"));
+        }
+    }
+}
+
+#[test]
+fn partial_selection_rejects_unreviewed_changes() {
+    let (_temp, paths, app, fs, registry, shortcuts, _) = fixture();
+    let root = paths.appdata.as_ref().unwrap().join("Acme Editor");
+    let file = root.join("remove.txt");
+    std::fs::write(&file, b"abc").unwrap();
+    let apps = [app];
+    let scanner = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone());
+    let remover = Arc::new(TestRemover::default());
+    let engine = CleanupEngine::new(
+        fs,
+        registry,
+        Arc::new(TestRegistryWriter::default()),
+        remover.clone(),
+        Arc::new(MemoryWriter::default()),
+        paths,
+        CleanupOptions {
+            reviewed_user_data: true,
+            ..CleanupOptions::default()
+        },
+    );
+    for change in 0..3 {
+        let c = scanner
+            .scan(&apps, &[])
+            .candidates
+            .into_iter()
+            .find(|c| c.path.as_ref() == Some(&root))
+            .unwrap();
+        let tree = c.contents.clone().unwrap();
+        let mut pick = rbu_core::junk::FolderSelection::new(tree.clone(), false);
+        pick.toggle(
+            tree.entries
+                .iter()
+                .position(|e| e.name == "remove.txt")
+                .unwrap(),
+        );
+        match change {
+            0 => std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000))
+                .unwrap(),
+            1 => std::fs::write(&file, b"updated").unwrap(),
+            _ => std::fs::write(root.join("new.txt"), b"new").unwrap(),
+        }
+        let partial = [(c.id.clone(), rbu_core::junk::CleanupChoice::Only(pick))].into();
+        let result = engine.run_reviewed(&[c], &apps, &[], &partial);
+        assert_eq!(result.results[0].status, CleanupStatus::Skipped);
+        assert!(remover.removed.lock().unwrap().is_empty());
+        assert!(file.exists() && root.join("settings.bin").exists());
+    }
+}
+
+#[test]
 fn scanner_finds_reversible_leftovers_and_blocks_shared_installs() {
     let (_temp, paths, app, fs, registry, shortcuts, install) = fixture();
     let scanner = JunkScanner::new(fs, registry, shortcuts, paths);
@@ -425,10 +705,170 @@ fn cleanup_writes_utf16_backup_before_deleting() {
 }
 
 #[test]
+fn startup_folder_scan_is_exact_unchecked_and_snapshot_bound() {
+    let (_temp, paths, _, fs, registry, shortcuts, _) = fixture();
+    let root = paths.program_data.clone().unwrap();
+    let dir = root.join("Demo-Startup-Production");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Demo.StartupLauncher.exe"), b"exe").unwrap();
+    std::fs::write(dir.join("Demo.StartupLauncher.log"), b"log").unwrap();
+    let scanner = JunkScanner::new(fs, registry, shortcuts, paths);
+    let scan = || scanner.scan_related_data("Demo", &[], None).unwrap().1;
+    let found = scan();
+    assert_eq!(found.candidates.len(), 1);
+    let item = &found.candidates[0];
+    assert_eq!(item.path.as_ref(), Some(&dir));
+    assert_eq!(item.file_count, Some(2));
+    assert_eq!(item.size_bytes, Some(6));
+    assert!(item.requires_review && !item.hard_blocked && !item.selected_by_default);
+    std::fs::write(dir.join("unrelated.txt"), b"new data").unwrap();
+    assert!(scan().candidates.is_empty());
+    assert_eq!(scan().failures.len(), 1);
+}
+
+#[test]
+fn related_folders_require_product_boundaries_and_dedicated_contents() {
+    let (_temp, paths, mut app, fs, registry, shortcuts, _) = fixture();
+    let local = paths.local_appdata.clone().unwrap();
+    let public = paths.public_root.clone().unwrap();
+    let shared = paths.program_data.clone().unwrap();
+    let add = |dir: &std::path::Path, file: &str| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(file), b"x").unwrap();
+    };
+    add(&local.join(".Nova Notes.backups"), "user.db");
+    add(&local.join("nova notes app.exe"), "settings");
+    add(&local.join(".Nova Notes Plus.backups"), "user.db");
+    add(&local.join("Nova Notes projects"), "user.txt");
+    add(&public.join("Nova Notes"), "Nova Notes.Launcher.exe");
+    add(&public.join("Nova Notes"), "Nova Notes.Launcher.log");
+    add(
+        &shared.join("Nova Notes-Startup-S-1-5-21-7"),
+        "Nova Notes.StartupLauncher.exe",
+    );
+    add(
+        &shared.join("Nova Notes-Startup-S-1-5-21-8"),
+        "Nova Notes.StartupLauncher.exe",
+    );
+    add(&shared.join("Nova Notes-Launcher"), "Other.Launcher.exe");
+    add(&shared.join("Nova Notes"), "Nova Notes.exe");
+    add(
+        &shared.join("SquirrelMachineInstalls"),
+        "Nova Notes.Launcher.exe",
+    );
+    let scanner = JunkScanner::new(fs, registry, shortcuts, paths);
+    let scan = || {
+        scanner
+            .scan_related_data("Nova Notes", &[], Some("S-1-5-21-7"))
+            .unwrap()
+            .1
+    };
+    let items = scan().candidates;
+    assert_eq!(items.len(), 4, "{items:?}");
+    assert!(items
+        .iter()
+        .all(|c| c.requires_review && !c.selected_by_default && !c.hard_blocked));
+    assert_eq!(items.iter().filter(|c| c.public_launcher).count(), 1);
+    assert_eq!(items.iter().filter(|c| c.is_backup_folder()).count(), 1);
+    assert!(items.iter().any(|c| c
+        .path
+        .as_ref()
+        .unwrap()
+        .ends_with("Nova Notes-Startup-S-1-5-21-7")));
+    add(&public.join("Nova Notes").join("private"), "notes.db");
+    assert!(!scan().candidates.iter().any(|c| c.public_launcher));
+    app.display_name = "Nova Notes".into();
+    assert!(scanner
+        .scan_related_data("Nova Notes", &[app], None)
+        .is_err());
+}
+
+#[test]
+fn removed_name_search_is_exact_guarded_and_never_preselected() {
+    let (_temp, paths, app, fs, registry, shortcuts, _install) = fixture();
+    let local = paths.local_appdata.as_ref().unwrap().join("acme editor");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("app.dll"), b"lib").unwrap();
+    let scanner = JunkScanner::new(fs, registry, shortcuts, paths);
+    for query in [
+        "",
+        r"..\x",
+        "..",
+        "*",
+        r"C:\Users",
+        "Packages",
+        "npm-cache",
+        "microsoft",
+    ] {
+        assert!(scanner.scan_removed_data(query, &[]).is_err(), "{query}");
+    }
+    assert!(scanner
+        .scan_removed_data("Acme-Editor", std::slice::from_ref(&app))
+        .is_err());
+    assert!(scanner
+        .scan_removed_data("Acme", &[])
+        .unwrap()
+        .1
+        .candidates
+        .is_empty());
+    let mut installed = app.clone();
+    installed.display_name = "Microsoft Visual Studio Code (User)".into();
+    assert!(scanner
+        .scan_removed_data("Code", std::slice::from_ref(&installed))
+        .is_err());
+    installed.display_name = "Example IDE".into();
+    installed.display_icon = Some(r#""C:\Apps\Vendor\Code.exe",0"#.into());
+    assert!(scanner.scan_removed_data("Code", &[installed]).is_err());
+    let scan = || scanner.scan_removed_data("Acme Editor", &[]).unwrap().1;
+    let found = scan();
+    assert_eq!(found.candidates.len(), 2);
+    assert!(found.candidates.iter().all(|c| c.requires_review
+        && !c.selected_by_default
+        && !c.hard_blocked
+        && c.kind == JunkKind::AppDataDirectory));
+    let candidate = found
+        .candidates
+        .iter()
+        .find(|c| c.path.as_ref() == Some(&local))
+        .unwrap();
+    assert_eq!(
+        candidate.confidence,
+        rbu_core::ConfidenceLevel::Questionable
+    );
+    assert_eq!(candidate.size_bytes, Some(3));
+    assert!(candidate.reasons[0].contains("1 DLL"));
+    assert_eq!(found, scan());
+    std::fs::write(local.join("new.bin"), b"x").unwrap();
+    assert!(!scan().candidates.contains(candidate));
+    std::fs::write(local.join("driver.sys"), b"x").unwrap();
+    assert!(scan()
+        .candidates
+        .iter()
+        .any(|c| c.confidence == rbu_core::ConfidenceLevel::Bad));
+}
+
+#[test]
+fn appdata_install_dlls_still_require_review_without_a_false_binary_warning() {
+    let (_temp, paths, mut app, fs, registry, shortcuts, _install) = fixture();
+    let folder = paths.appdata.as_ref().unwrap().join("Acme Editor");
+    app.install_location = Some(folder.clone());
+    std::fs::write(folder.join("app.dll"), b"abc").unwrap();
+    let report = JunkScanner::new(fs, registry, shortcuts, paths).scan(&[app], &[]);
+    let matched: Vec<_> = report
+        .candidates
+        .iter()
+        .filter(|c| c.path.as_ref() == Some(&folder))
+        .collect();
+    assert_eq!(matched.len(), 1);
+    assert!(matched[0].requires_review && !matched[0].selected_by_default);
+    assert!(matched[0].confidence >= rbu_core::ConfidenceLevel::Good);
+}
+
+#[test]
 fn bad_rated_leftover_requires_explicit_unlock_and_hard_blocks_still_win() {
     let (_temp, paths, app, fs, registry, shortcuts, _install) = fixture();
     let appdata = paths.appdata.as_ref().unwrap().join("Acme Editor");
-    std::fs::write(appdata.join("helper.dll"), b"dll").unwrap();
+    std::fs::write(appdata.join("driver.sys"), b"sys").unwrap();
     let scanner = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone());
     let report = scanner.scan(std::slice::from_ref(&app), &[]);
     let risky = report
@@ -438,6 +878,11 @@ fn bad_rated_leftover_requires_explicit_unlock_and_hard_blocks_still_win() {
         .expect("appdata candidate");
     assert_eq!(risky.confidence, rbu_core::ConfidenceLevel::Bad);
     assert!(!risky.hard_blocked);
+    assert!(risky.requires_review && !risky.selected_by_default);
+    assert_eq!((risky.file_count, risky.size_bytes), (Some(2), Some(7)));
+    assert!(risky.reasons.iter().any(|r| r.contains("matches the app")));
+    assert!(risky.reasons.iter().any(|r| r.contains("1 SYS file")));
+    assert!(risky.reasons.iter().any(|r| r.contains("personal data")));
 
     let engine = |allow_risky| {
         let remover = Arc::new(TestRemover::default());
@@ -452,6 +897,7 @@ fn bad_rated_leftover_requires_explicit_unlock_and_hard_blocks_still_win() {
                 min_confidence: rbu_core::ConfidenceLevel::Bad,
                 allow_questionable: true,
                 allow_risky,
+                reviewed_user_data: true,
                 backup_root: Some(_temp.path().join("backup")),
                 ..CleanupOptions::default()
             },
@@ -724,6 +1170,11 @@ fn a_safety_blocked_candidate_is_never_scheduled_for_reboot() {
         target: None,
         display: program_files.display().to_string(),
         size_bytes: None,
+        file_count: None,
+        contents: None,
+        requires_review: false,
+        public_launcher: false,
+        registration: None,
         confidence: ConfidenceLevel::Good,
         hard_blocked: false,
         reasons: vec!["test fixture".into()],
@@ -787,6 +1238,206 @@ fn an_unelevated_process_reports_the_missing_administrator_rights() {
     assert!(deleter.scheduled.lock().unwrap().is_empty());
 }
 
+#[derive(Default)]
+struct DemoTasks(Mutex<bool>);
+impl rbu_core::junk::TaskFolders for DemoTasks {
+    fn is_empty(&self, name: &str) -> Result<bool, String> {
+        Ok(name == "Demo" && !*self.0.lock().unwrap())
+    }
+    fn remove_empty(&self, name: &str) -> Result<(), String> {
+        assert_eq!(name, "Demo");
+        *self.0.lock().unwrap() = true;
+        Ok(())
+    }
+}
+
+fn user_key(path: &str) -> RegistryKey {
+    RegistryKey::new(RegistryHive::Hkcu, RegistryView::Native64, path)
+}
+
+fn reg_string(name: &str, path: &str) -> RegistryValue {
+    RegistryValue {
+        name: name.into(),
+        kind: RegistryValueKind::String,
+        data: RegistryData::String(path.into()),
+    }
+}
+
+#[test]
+fn registrations_are_product_specific_empty_or_provably_stale() {
+    let (_tmp, paths, _, fs, reg, shortcuts, _) = fixture();
+    let scanner = JunkScanner::new(fs, reg.clone(), shortcuts, paths);
+    let registered = user_key(r"Software\RegisteredApplications");
+    let package = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages\Vendor.Demo_1.2.3.4_x64__vendor\Demo\Capabilities";
+    let mut expanded = reg_string("expanded", package);
+    expanded.kind = RegistryValueKind::ExpandString;
+    reg.entries.lock().unwrap().insert(
+        registered,
+        vec![
+            reg_string("old", package),
+            reg_string("other", &package.replace("Vendor.Demo", "Demo.Editor")),
+            reg_string("live", r"Software\Demo\Capabilities"),
+            reg_string("control", r"Software\Demo Pro\Capabilities"),
+            reg_string("bad", r"Software\..\Demo\Capabilities"),
+            expanded,
+        ],
+    );
+    let empty = user_key(r"Software\Demo-Production");
+    let protocol = user_key(r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\demo");
+    reg.insert(user_key(r"Software\Demo\Capabilities"));
+    reg.insert(user_key(r"Software\Demo"));
+    reg.insert(empty.clone());
+    reg.insert(protocol.clone());
+    let scan = |name: &str, apps: &[AppEntry]| {
+        let mut report = rbu_core::JunkReport::default();
+        let app = AppEntry::new("id", name, AppSource::Orphaned);
+        scanner.scan_registrations(&app, apps, &DemoTasks::default(), &mut report);
+        assert!(report.failures.is_empty());
+        report.candidates
+    };
+    let found = scan("Demo", &[]);
+    assert_eq!(found.len(), 4);
+    assert_eq!(
+        found
+            .iter()
+            .filter(|c| c.kind == JunkKind::RegisteredApplication)
+            .count(),
+        1
+    );
+    assert!(found.iter().any(|c| c.display.ends_with("old")));
+    assert!(found
+        .iter()
+        .all(|c| c.requires_review && !c.selected_by_default && c.registry_key.is_none()));
+    let installed = AppEntry::new(
+        "appx:Vendor.Demo_3.0.0.0_x64__vendor",
+        "Localized name",
+        AppSource::AppX,
+    );
+    assert!(scan("Demo", &[installed]).is_empty());
+    for name in [
+        "Microsoft",
+        "Classes",
+        "RegisteredApplications",
+        r"Demo\Other",
+        "Demo.",
+        "..",
+        "Windows",
+    ] {
+        reg.insert(user_key(&format!(r"Software\{name}")));
+        assert!(scan(name, &[]).is_empty());
+    }
+    reg.insert(user_key(r"Software\Classes\demo"));
+    reg.insert(user_key(package));
+    reg.entries
+        .lock()
+        .unwrap()
+        .insert(empty, vec![reg_string("", "default")]);
+    let found = scan("Demo", &[]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].kind, JunkKind::TaskFolder);
+}
+
+impl RegistryWriter for MockRegistry {
+    fn delete_tree(&self, _: &RegistryKey) -> Result<(), RegistryError> {
+        panic!("never delete shared trees")
+    }
+    fn delete_empty_key(&self, key: &RegistryKey) -> Result<(), RegistryError> {
+        assert!(self.entries.lock().unwrap().remove(key).unwrap().is_empty());
+        Ok(())
+    }
+    fn delete_matching_value(
+        &self,
+        key: &RegistryKey,
+        v: &RegistryValue,
+    ) -> Result<(), RegistryError> {
+        self.entries
+            .lock()
+            .unwrap()
+            .get_mut(key)
+            .unwrap()
+            .retain(|other| other != v);
+        Ok(())
+    }
+}
+
+#[test]
+fn reviewed_registration_cleanup_is_narrow_and_aborts_on_backup_failure() {
+    let (_tmp, paths, _, fs, reg, shortcuts, _) = fixture();
+    let scanner = JunkScanner::new(fs.clone(), reg.clone(), shortcuts, paths.clone());
+    let tasks = Arc::new(DemoTasks::default());
+    let registered = user_key(r"Software\RegisteredApplications");
+    let stale = reg_string("demo", r"Software\Demo\Capabilities");
+    let other = reg_string("Other", r"Software\Other\Capabilities");
+    let key = user_key(r"Software\Demo-Production");
+    reg.insert(key.clone());
+    reg.entries
+        .lock()
+        .unwrap()
+        .insert(registered.clone(), vec![stale, other.clone()]);
+    let app = AppEntry::new("id", "Demo", AppSource::Orphaned);
+    let mut report = rbu_core::JunkReport::default();
+    scanner.scan_registrations(&app, &[], tasks.as_ref(), &mut report);
+    assert_eq!(report.candidates.len(), 3);
+    let run = |writer: Arc<dyn FileWriter>, remaining: &[AppEntry]| {
+        let opts = CleanupOptions {
+            min_confidence: rbu_core::ConfidenceLevel::Questionable,
+            allow_questionable: true,
+            reviewed_user_data: true,
+            backup_root: Some(PathBuf::from("backups")),
+            ..Default::default()
+        };
+        CleanupEngine::new(
+            fs.clone(),
+            reg.clone(),
+            reg.clone(),
+            Arc::new(TestRemover::default()),
+            writer,
+            paths.clone(),
+            opts,
+        )
+        .with_task_folders(tasks.clone())
+        .run(&report.candidates, std::slice::from_ref(&app), remaining)
+    };
+    let writer = Arc::new(MemoryWriter::default());
+    assert!(run(writer.clone(), std::slice::from_ref(&app))
+        .results
+        .iter()
+        .all(|r| r.status == CleanupStatus::Skipped));
+    assert!(run(Arc::new(FailingWriter), &[]).aborted);
+    assert!(!*tasks.0.lock().unwrap());
+    assert_eq!(reg.values(&registered).unwrap().len(), 2);
+    assert!(reg.key_exists(&key).unwrap());
+    // A key acquiring a child between review and cleanup must survive.
+    reg.insert(key.child("New"));
+    let done = run(writer.clone(), &[]);
+    assert!(reg.key_exists(&key).unwrap());
+    assert_eq!(
+        done.results
+            .iter()
+            .filter(|r| r.status == CleanupStatus::Cleaned)
+            .count(),
+        2
+    );
+    assert_eq!(reg.values(&registered).unwrap(), vec![other]);
+    let files = writer.files.lock().unwrap();
+    let bytes = files
+        .iter()
+        .find(|(name, _)| name.extension().is_some_and(|ext| ext == "reg"))
+        .unwrap()
+        .1;
+    let text = String::from_utf16(
+        &bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert!(text.contains("Capabilities") && !text.contains("Other"));
+}
+
 #[test]
 fn normal_deletion_succeeds_without_calling_the_reboot_scheduler() {
     let (temp, paths, app, fs, registry, shortcuts, _install) = fixture();
@@ -835,6 +1486,7 @@ fn dry_run_never_calls_the_reboot_scheduler() {
         CleanupOptions {
             backup_root: Some(temp.path().join("backup")),
             delete_on_reboot: true,
+            reviewed_user_data: true,
             dry_run: true,
             ..CleanupOptions::default()
         },
@@ -856,7 +1508,7 @@ fn dry_run_never_calls_the_reboot_scheduler() {
 fn a_risky_candidate_without_opt_in_never_reaches_the_scheduler() {
     let (temp, paths, app, fs, registry, shortcuts, _install) = fixture();
     let appdata = paths.appdata.as_ref().unwrap().join("Acme Editor");
-    std::fs::write(appdata.join("helper.dll"), b"dll").unwrap();
+    std::fs::write(appdata.join("driver.sys"), b"sys").unwrap();
     let scanner = JunkScanner::new(fs.clone(), registry.clone(), shortcuts, paths.clone());
     let report = scanner.scan(std::slice::from_ref(&app), &[]);
     let risky = report
@@ -877,6 +1529,7 @@ fn a_risky_candidate_without_opt_in_never_reaches_the_scheduler() {
         CleanupOptions {
             min_confidence: ConfidenceLevel::Bad,
             allow_questionable: true,
+            reviewed_user_data: true,
             allow_risky: false,
             delete_on_reboot: true,
             backup_root: Some(temp.path().join("backup")),

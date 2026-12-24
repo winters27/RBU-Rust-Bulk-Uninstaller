@@ -82,8 +82,10 @@ impl AppProvider for SteamAppProvider {
                         continue;
                     }
                 };
-                if let Some(app) = manifest_entry(&contents, &library) {
+                if let Some(mut app) = manifest_entry(&contents, &library) {
                     if seen_apps.insert(app.id.clone()) {
+                        app.install_date = self.fs.created_date(&entry.path);
+                        app.install_date_estimated = app.install_date.is_some();
                         apps.push(app);
                     }
                 }

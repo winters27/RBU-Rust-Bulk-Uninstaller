@@ -134,6 +134,9 @@ impl RbuApp {
                                 selected: self.model.selected_count(),
                             },
                         );
+                        if menu.find_leftovers {
+                            self.wizard.open_finder();
+                        }
                         if menu.export {
                             self.open_export();
                         }

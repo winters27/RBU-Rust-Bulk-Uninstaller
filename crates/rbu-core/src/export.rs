@@ -105,6 +105,7 @@ fn csv_row(app: &AppEntry) -> Vec<String> {
         app.publisher.clone().unwrap_or_default(),
         app.version.clone().unwrap_or_default(),
         app.install_date
+            .filter(|_| !app.install_date_estimated)
             .map(|date| date.to_string())
             .unwrap_or_default(),
         path_text(app.install_location.as_deref()),

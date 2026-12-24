@@ -270,14 +270,18 @@ pub(crate) fn matches_search_query(entry: &StartupEntry, query: &str) -> bool {
 /// does not exist on disk. Bare commands such as `rundll32.exe` or shell
 /// indirections are left alone because their target is resolved elsewhere.
 pub fn entry_has_warning(entry: &StartupEntry) -> bool {
+    if entry.missing_target.is_some() {
+        return true;
+    }
+    if entry.launch_path.is_some() {
+        return false;
+    }
     let command = entry.command.trim();
     if command.is_empty() {
         return true;
     }
-    let parsed = rbu_core::parse_command(command, &rbu_core::RealFileSystem);
-    let program = parsed.program.to_string_lossy();
-    let path_like = program.contains('\\') || program.contains('/');
-    path_like && !parsed.program_exists
+    rbu_core::util::exe_path_from_command(command)
+        .is_some_and(|path| path.is_absolute() && rbu_win32::startup::confirmed_missing(&path))
 }
 
 /// Ids of entries whose local startup target is missing.
@@ -484,7 +488,7 @@ impl StartupLinkIndex {
             if !seen.insert(entry.id.as_str()) {
                 continue;
             }
-            let Some((app_id, app_name)) = owners.owner_of_command(&entry.command) else {
+            let Some((app_id, app_name)) = entry.owner(owners) else {
                 continue;
             };
             resolved.push((entry, app_id, app_name));
@@ -574,11 +578,6 @@ impl StartupLinkIndex {
 }
 
 /// Resolve the installed app that owns the executable a startup command runs.
-/// Kept as the single rule used by [`StartupLinkIndex::build`].
-pub fn owner_app_id<'a>(owners: &'a InstallOwnerIndex, command: &str) -> Option<&'a str> {
-    owners.owner_of_command(command).map(|(app_id, _)| app_id)
-}
-
 /// Multi-select over the Startup table's visible rows.
 ///
 /// The anchor is the fixed end of a `Shift+Click` range and mirrors the
@@ -1546,6 +1545,16 @@ mod tests {
         );
         assert_eq!(links.presence("app-gone"), StartupPresence::None);
         assert_eq!(StartupPresence::default(), StartupPresence::None);
-        assert_eq!(super::owner_app_id(&owners, "not a command"), None);
+        assert_eq!(
+            entry(
+                "Unknown",
+                "not a command",
+                StartupSource::Run,
+                StartupScope::User,
+                true
+            )
+            .owner(&owners),
+            None
+        );
     }
 }

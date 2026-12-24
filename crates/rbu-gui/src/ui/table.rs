@@ -123,19 +123,9 @@ mod rows;
 pub(crate) use columns::SIZE_GUTTER;
 use columns::*;
 
-/// `(all_selected, some_selected)` for the header checkbox, counted against
-/// selectable (non-protected) visible rows: `select_all_filtered` skips
-/// protected apps, so they must not keep `all_selected` permanently false.
+#[cfg(test)]
 fn header_selection_state(model: &AppListModel) -> (bool, bool) {
-    let selectable_visible = model
-        .filtered_indices
-        .iter()
-        .filter(|index| !model.is_protected(&model.apps[**index].id))
-        .count();
-    let selected_visible = model.selected_visible();
-    let all_selected = selectable_visible > 0 && selected_visible == selectable_visible;
-    let some_selected = selected_visible > 0 && selected_visible < selectable_visible;
-    (all_selected, some_selected)
+    model.selection_state_in(model.filtered_indices.iter().copied())
 }
 
 /// Auto-hide the next optional column when user-dragged widths leave no room.
@@ -329,7 +319,11 @@ pub fn show(
             tokens.surface_subtle,
         );
 
-        let (all_selected, some_selected) = header_selection_state(model);
+        let (all_selected, some_selected) =
+            model.selection_state_in(flat.iter().filter_map(|row| match row {
+                FlatRow::App(index) => Some(*index),
+                FlatRow::Group(_) => None,
+            }));
 
         let mut header_bottom = None;
         let mut header_response: Option<egui::Response> = None;
@@ -533,14 +527,22 @@ mod tests {
         theme_setting: crate::state::settings::ThemeSetting,
         model: &AppListModel,
     ) -> Vec<egui::epaint::ClippedShape> {
-        use crate::test_support::paint;
+        paint_apps_table_at_scale(theme_setting, model, 1.0)
+    }
+
+    fn paint_apps_table_at_scale(
+        theme_setting: crate::state::settings::ThemeSetting,
+        model: &AppListModel,
+        scale: f32,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        use crate::test_support::paint_at_scale;
         use crate::worker::icons::{IconCache, IconRequest};
         use std::sync::mpsc;
 
         let mut icons = IconCache::default();
         let (requests, _service) = mpsc::channel::<IconRequest>();
         let mut actions = Vec::new();
-        paint(960.0, 600.0, theme_setting, |ui| {
+        paint_at_scale(960.0, 600.0, theme_setting, scale, |ui| {
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(12, 10))
                 .show(ui, |ui| {
@@ -717,6 +719,11 @@ mod tests {
             (true, false),
             "every selectable row is selected, so the header clears on the next click"
         );
+
+        model.toggle_selection("beta");
+        assert!(model.selected.contains("beta"));
+        model.toggle_select_all_filtered();
+        assert!(model.selected.is_empty());
 
         // No selectable rows at all: never vacuously all-selected.
         model.toggle_protected("alpha");
@@ -1301,20 +1308,7 @@ mod tests {
         use crate::state::settings::ThemeSetting;
         use crate::test_support::THEMES;
 
-        let sources = [
-            AppSource::Registry,
-            AppSource::Msi,
-            AppSource::AppX,
-            AppSource::Winget,
-            AppSource::Scoop,
-            AppSource::Chocolatey,
-            AppSource::Steam,
-            AppSource::Epic,
-            AppSource::Gog,
-            AppSource::Ea,
-            AppSource::Ubisoft,
-            AppSource::Orphaned,
-        ];
+        let sources = crate::state::filters::SOURCE_FILTERS.map(|(source, _)| source);
         for theme_setting in THEMES {
             let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
             let apps = sources
@@ -1329,61 +1323,64 @@ mod tests {
                 })
                 .collect();
             let mut model = AppListModel::default();
+            model.filters.show_windows_features = true;
+            model.filters.show_windows_updates = true;
             model.set_apps(apps);
-            let shapes = paint_apps_table(theme_setting, &model);
-            for source in sources {
-                let label = source_label(source);
-                let expected = tokens.source_pill(source);
-                let (text_rect, text_clip, color, rows) = shapes
-                    .iter()
-                    .find_map(|clipped| match &clipped.shape {
-                        egui::Shape::Text(text) if text.galley.text() == label => Some((
-                            text_rect(text),
-                            clipped.clip_rect,
-                            text_run_color(text),
-                            text.galley.rows.len(),
-                        )),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| {
-                        panic!("{theme_setting:?}: {source:?} Source pill text missing")
-                    });
-                assert_eq!(
-                    rows, 1,
-                    "{theme_setting:?}: {source:?} Source label wrapped"
-                );
-                assert_eq!(
-                    color, expected.text,
-                    "{theme_setting:?}: {source:?} Source pill text colour mismatch"
-                );
-                let (pill, pill_clip) = shapes
-                    .iter()
-                    .find_map(|clipped| match &clipped.shape {
-                        egui::Shape::Rect(rect)
-                            if rect.fill == expected.fill
-                                && rect.stroke.width == 0.0
-                                && rect.corner_radius.nw == 9
-                                && (rect.rect.height() - 20.0).abs() < 0.01
-                                && rect.rect.contains(text_rect.center()) =>
-                        {
-                            Some((rect.rect, clipped.clip_rect))
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| {
-                        panic!("{theme_setting:?}: {source:?} Source pill fill missing")
-                    });
-                assert!(
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                let shapes = paint_apps_table_at_scale(theme_setting, &model, scale);
+                for source in sources {
+                    let label = source_label(source);
+                    let expected = tokens.source_pill(source);
+                    let (text_rect, text_clip, color, rows) = shapes
+                        .iter()
+                        .find_map(|clipped| match &clipped.shape {
+                            egui::Shape::Text(text) if text.galley.text() == label => Some((
+                                text_rect(text),
+                                clipped.clip_rect,
+                                text_run_color(text),
+                                text.galley.rows.len(),
+                            )),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("{theme_setting:?}: {source:?} Source pill text missing")
+                        });
+                    assert_eq!(
+                        rows, 1,
+                        "{theme_setting:?}: {source:?} Source label wrapped"
+                    );
+                    assert_eq!(
+                        color, expected.text,
+                        "{theme_setting:?}: {source:?} Source pill text colour mismatch"
+                    );
+                    let (pill, pill_clip) = shapes
+                        .iter()
+                        .find_map(|clipped| match &clipped.shape {
+                            egui::Shape::Rect(rect)
+                                if rect.fill == expected.fill
+                                    && rect.stroke.width == 0.0
+                                    && rect.corner_radius.nw == 9
+                                    && (rect.rect.height() - 20.0).abs() < 0.01
+                                    && rect.rect.contains(text_rect.center()) =>
+                            {
+                                Some((rect.rect, clipped.clip_rect))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("{theme_setting:?}: {source:?} Source pill fill missing")
+                        });
+                    assert!(
                     text_rect.left() >= pill.left() + 7.5
                         && pill.right() - text_rect.right() >= 7.5,
                     "{theme_setting:?}: {source:?} pill text lacks padding: {text_rect:?} in {pill:?}"
                 );
-                assert!(
+                    assert!(
                     pill.width() <= SOURCE_MIN,
                     "{theme_setting:?}: {source:?} pill is {:.2}px wide, wider than SOURCE_MIN {SOURCE_MIN}",
                     pill.width()
                 );
-                assert!(
+                    assert!(
                     pill.left() >= pill_clip.left() - 0.5
                         && pill.right() <= pill_clip.right() + 0.5
                         && pill.top() >= pill_clip.top() - 0.5
@@ -1392,17 +1389,18 @@ mod tests {
                         && text_rect.right() <= text_clip.right() + 0.5,
                     "{theme_setting:?}: {source:?} Source pill clipped: pill {pill:?} in {pill_clip:?}, text {text_rect:?} in {text_clip:?}"
                 );
-                assert!(
-                    shapes.iter().any(|clipped| match &clipped.shape {
-                        egui::Shape::Rect(rect) => {
-                            rect.rect == pill
-                                && rect.stroke.width == 1.0
-                                && rect.stroke.color == expected.border
-                        }
-                        _ => false,
-                    }),
-                    "{theme_setting:?}: {source:?} Source pill needs its toned hairline"
-                );
+                    assert!(
+                        shapes.iter().any(|clipped| match &clipped.shape {
+                            egui::Shape::Rect(rect) => {
+                                rect.rect == pill
+                                    && rect.stroke.width == 1.0
+                                    && rect.stroke.color == expected.border
+                            }
+                            _ => false,
+                        }),
+                        "{theme_setting:?}: {source:?} Source pill needs its toned hairline"
+                    );
+                }
             }
         }
     }
@@ -2416,7 +2414,7 @@ mod tests {
                 egui::Shape::Text(text) => {
                     if text.galley.text() == "Size" {
                         size_header = Some(egui::Rect::from_min_size(text.pos, text.galley.size()));
-                    } else if text.galley.text() == format_size(Some(132_276_000)) {
+                    } else if text.galley.text() == format!("~{}", format_size(Some(132_276_000))) {
                         size_text = Some(egui::Rect::from_min_size(text.pos, text.galley.size()));
                         size_cell = Some(shape.clip_rect);
                     }
@@ -2644,10 +2642,12 @@ mod tests {
             "Registry",
             "2 apps · 3.0 KB",
             "MSI",
-            "1 apps · —",
+            "1 app",
             "Alpha",
             "Beta",
             "Gamma",
+            "~1.0 KB",
+            "~2.0 KB",
         ] {
             assert!(
                 painted.iter().any(|(text, _)| text == expected),

@@ -154,7 +154,11 @@ impl RegistryStartup {
         Ok(())
     }
 
-    pub(super) fn delete(&self, entry: &StartupEntry) -> Result<(), StartupError> {
+    pub(super) fn delete(
+        &self,
+        entry: &StartupEntry,
+        backup_root: &std::path::Path,
+    ) -> Result<(), StartupError> {
         let location = location_for(entry).ok_or_else(|| {
             StartupError::new(
                 -1,
@@ -166,7 +170,68 @@ impl RegistryStartup {
         } else {
             quarantine_path(entry.source)
         };
-        delete_raw_value(location.hive, location.view, path, &entry.name).map_err(startup_error)
+        let read = || {
+            read_raw_value(location.hive, location.view, path, &entry.name)
+                .map_err(startup_error)?
+                .ok_or_else(|| StartupError::new(0, "Startup value no longer exists."))
+        };
+        let raw = read()?;
+        let (_, data) = crate::registry::decode_value_slice(raw.kind, &raw.bytes);
+        if !matches!(data, rbu_core::ports::RegistryData::String(ref text) if text==&entry.command)
+            || entry.name.chars().any(char::is_control)
+        {
+            return Err(StartupError::new(
+                0,
+                "Startup value changed or cannot be backed up. Rescan before removing it.",
+            ));
+        }
+        let hive = match location.hive {
+            RegistryHive::Hklm => "HKEY_LOCAL_MACHINE",
+            RegistryHive::Hkcu => "HKEY_CURRENT_USER",
+        };
+        let view = match location.view {
+            RegistryView::Native32 => 32,
+            RegistryView::Native64 => 64,
+        };
+        let name = entry.name.replace('\\', "\\\\").replace('"', "\\\"");
+        let bytes = raw
+            .bytes
+            .chunks(24)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join(",\\\r\n  ");
+        let text = format!("Windows Registry Editor Version 5.00\r\n\r\n; Restore with reg import entry.reg /reg:{view}\r\n[{hive}\\{path}]\r\n\"{name}\"=hex({:x}):{bytes}\r\n",raw.kind.0);
+        super::backup::save(
+            backup_root,
+            entry,
+            "entry.reg",
+            super::backup::utf16(&text).as_slice(),
+        )
+        .map_err(|err| StartupError::new(0, format!("Startup backup failed: {err}")))?;
+        let current = read()?;
+        if current.kind != raw.kind || current.bytes != raw.bytes {
+            return Err(StartupError::new(
+                0,
+                "Startup value changed during backup. Rescan before removing it.",
+            ));
+        }
+        delete_raw_value(location.hive, location.view, path, &entry.name).map_err(startup_error)?;
+        if read_raw_value(location.hive, location.view, path, &entry.name)
+            .map_err(startup_error)?
+            .is_some()
+        {
+            return Err(StartupError::new(
+                0,
+                "Windows still reports this startup value.",
+            ));
+        }
+        Ok(())
     }
 }
 
