@@ -38,14 +38,14 @@ impl RbuApp {
         }
     }
 
-    /// Rebuild the Boot-column presence map from the current Startup entries
+    /// Rebuild the bidirectional link index from the current Startup entries
     /// and the model's latest install-owner index.
-    pub(super) fn refresh_startup_presence(&mut self) {
-        let presence = crate::state::startup::presence_for_entries(
+    pub(super) fn refresh_startup_links(&mut self) {
+        let links = crate::state::startup::StartupLinkIndex::build(
             self.startup.entries(),
             self.model.install_owners(),
         );
-        self.model.set_startup_presence(presence);
+        self.model.set_startup_links(links);
     }
 
     pub(super) fn drain_events(&mut self, ctx: &egui::Context) {
@@ -56,6 +56,8 @@ impl RbuApp {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.enrichment_active = false;
                     self.pending_storage.clear();
+                    self.windows_features_loading = false;
+                    self.windows_updates_loading = false;
                     if self.scanning
                         || self.startup.loading
                         || self.startup.busy
@@ -122,13 +124,17 @@ impl RbuApp {
                     );
                     // A rescan may have changed install owners: relink the
                     // already-loaded startup entries before the prefetch below.
-                    self.refresh_startup_presence();
+                    self.refresh_startup_links();
                     // Keep still-referenced textures across the rescan; only
                     // specs that no live app or startup entry names anymore are
                     // dropped.
                     self.icons
                         .retain_live(&self.model.apps, self.startup.entries());
                     self.scanning = false;
+                    self.windows_features_loading = false;
+                    self.windows_updates_loading = false;
+                    self.windows_features_loaded = self.model.filters.show_windows_features;
+                    self.windows_updates_loaded = self.model.filters.show_windows_updates;
                     self.status = Some(StatusMessage {
                         text: format!("Loaded {count} apps"),
                         error: false,
@@ -140,6 +146,32 @@ impl RbuApp {
                     if self.engine_ready && !self.startup.loading {
                         self.request_startup_load();
                     }
+                    self.sync_windows_component_filters();
+                }
+                GuiEvent::WindowsComponentsLoaded { source, report } => {
+                    let count = report.apps.len();
+                    match source {
+                        rbu_core::AppSource::WindowsFeature => {
+                            self.windows_features_loading = false;
+                            self.windows_features_loaded = true;
+                        }
+                        rbu_core::AppSource::WindowsUpdate => {
+                            self.windows_updates_loading = false;
+                            self.windows_updates_loaded = true;
+                        }
+                        _ => {}
+                    }
+                    self.provider_failures.extend(report.failures);
+                    self.model.set_apps(report.apps);
+                    self.refresh_startup_links();
+                    self.icons
+                        .retain_live(&self.model.apps, self.startup.entries());
+                    let label = match source {
+                        rbu_core::AppSource::WindowsFeature => "Windows features",
+                        rbu_core::AppSource::WindowsUpdate => "Windows updates",
+                        _ => "Windows components",
+                    };
+                    self.set_status(format!("Loaded {label} ({count} total apps)"));
                 }
                 GuiEvent::DeadRegistryReady(entries) => {
                     self.model.set_dead_registry(entries);
@@ -234,12 +266,8 @@ impl RbuApp {
                     self.startup.loading = true;
                 }
                 GuiEvent::StartupLoaded(listing) => {
-                    let presence = crate::state::startup::presence_by_app(
-                        &listing,
-                        self.model.install_owners(),
-                    );
-                    self.model.set_startup_presence(presence);
                     self.startup.set_listing(listing);
+                    self.refresh_startup_links();
                     // A reload can name new executables; keep the textures both
                     // tables still reference and drop the rest.
                     self.icons
@@ -274,7 +302,7 @@ impl RbuApp {
                     failures,
                 } => {
                     self.startup.apply_batch_finished(listing);
-                    self.refresh_startup_presence();
+                    self.refresh_startup_links();
                     self.icons
                         .retain_live(&self.model.apps, self.startup.entries());
                     if failures.is_empty() {
@@ -692,6 +720,10 @@ mod tests {
             pending_storage: Vec::new(),
             storage_table_rect: None,
             storage_map_rect: None,
+            windows_features_loading: false,
+            windows_updates_loading: false,
+            windows_features_loaded: false,
+            windows_updates_loaded: false,
             treemap: Default::default(),
             scroll_to_focused: None,
             window: None,
@@ -1298,6 +1330,252 @@ mod tests {
     }
 
     #[test]
+    fn startup_toggle_and_delete_refresh_app_boot_links() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx) = test_app(&ctx);
+        let mut acme = AppEntry::new("app-acme", "Acme", AppSource::Registry);
+        acme.install_location = Some(std::path::PathBuf::from(r"C:\Apps\Acme"));
+        event_tx
+            .send(GuiEvent::AppsLoaded(rbu_core::DiscoveryReport {
+                apps: vec![acme],
+                failures: Vec::new(),
+            }))
+            .unwrap();
+        app.drain_events(&ctx);
+
+        let first = startup_entry("Acme One", r"C:\Apps\Acme\one.exe", true);
+        let second = startup_entry("Acme Two", r"C:\Apps\Acme\two.exe", false);
+        let listing = StartupListing {
+            entries: vec![first.clone(), second.clone()],
+            failures: Vec::new(),
+        };
+        event_tx
+            .send(GuiEvent::StartupLoaded(listing.clone()))
+            .unwrap();
+        app.drain_events(&ctx);
+        let links = app
+            .model
+            .startup_links()
+            .app_links("app-acme")
+            .expect("both entries resolve to Acme");
+        assert_eq!(links.entries.len(), 2);
+        assert_eq!(links.pill_label, "On (2)");
+        assert_eq!(
+            links.presence,
+            crate::state::startup::StartupPresence::Enabled(1)
+        );
+        assert_eq!(
+            app.model.startup_links().owner_for_entry(&first.id),
+            Some(("app-acme", "Acme"))
+        );
+        assert_eq!(
+            app.model.startup_links().owner_for_entry(&second.id),
+            Some(("app-acme", "Acme"))
+        );
+
+        let mut toggled = listing.clone();
+        toggled.entries[0].enabled = false;
+        event_tx
+            .send(GuiEvent::StartupBatchFinished {
+                listing: toggled,
+                action: BulkAction::Disable,
+                succeeded: 1,
+                failures: Vec::new(),
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        let links = app
+            .model
+            .startup_links()
+            .app_links("app-acme")
+            .expect("links survive the toggle");
+        assert_eq!(
+            links.presence,
+            crate::state::startup::StartupPresence::Disabled
+        );
+        assert_eq!(links.pill_label, "Off (2)");
+
+        event_tx
+            .send(GuiEvent::StartupBatchFinished {
+                listing: StartupListing {
+                    entries: vec![second.clone()],
+                    failures: Vec::new(),
+                },
+                action: BulkAction::Delete,
+                succeeded: 1,
+                failures: Vec::new(),
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        let links = app
+            .model
+            .startup_links()
+            .app_links("app-acme")
+            .expect("one linked row remains");
+        assert_eq!(links.entries.len(), 1);
+        assert_eq!(links.pill_label, "Off");
+        assert!(app
+            .model
+            .startup_links()
+            .owner_for_entry(&first.id)
+            .is_none());
+
+        event_tx
+            .send(GuiEvent::StartupBatchFinished {
+                listing: StartupListing::default(),
+                action: BulkAction::Delete,
+                succeeded: 1,
+                failures: Vec::new(),
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(app.model.startup_links().app_links("app-acme").is_none());
+        assert_eq!(
+            app.model.startup_presence("app-acme"),
+            crate::state::startup::StartupPresence::None
+        );
+        assert!(app.model.startup_links().is_empty());
+    }
+
+    #[test]
+    fn boot_pill_action_jumps_to_startup_relaxes_filters_and_scrolls() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx) = test_app(&ctx);
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path().join("Acme");
+        std::fs::create_dir_all(&install).unwrap();
+        let main_exe = install.join("main.exe");
+        let tray_exe = install.join("tray.exe");
+        std::fs::write(&main_exe, b"main").unwrap();
+        std::fs::write(&tray_exe, b"tray").unwrap();
+        let mut acme = AppEntry::new("app-acme", "Acme", AppSource::Registry);
+        acme.install_location = Some(install);
+        event_tx
+            .send(GuiEvent::AppsLoaded(rbu_core::DiscoveryReport {
+                apps: vec![acme],
+                failures: Vec::new(),
+            }))
+            .unwrap();
+        app.drain_events(&ctx);
+        let first = startup_entry("Acme Main", &main_exe.display().to_string(), true);
+        let second = startup_entry("Acme Tray", &tray_exe.display().to_string(), false);
+        event_tx
+            .send(GuiEvent::StartupLoaded(StartupListing {
+                entries: vec![first.clone(), second],
+                failures: Vec::new(),
+            }))
+            .unwrap();
+        app.drain_events(&ctx);
+        let primary = app
+            .model
+            .startup_links()
+            .app_links("app-acme")
+            .and_then(|links| links.primary_entry_id())
+            .map(str::to_owned)
+            .expect("Boot pill has a primary entry");
+        assert_eq!(primary, first.id, "first enabled entry wins the jump");
+
+        app.tab = Tab::Applications;
+        app.startup.query = "no-such-startup".to_owned();
+        app.startup.filters = crate::state::startup::StartupFilters {
+            enabled: Some(false),
+            warnings_only: true,
+            scope: Some(rbu_core::StartupScope::Machine),
+            sources: 1
+                << crate::state::startup::startup_source_index(
+                    rbu_core::StartupSource::StartupFolder,
+                ),
+        };
+        app.apply_actions(
+            &ctx,
+            vec![crate::ui::table::RowAction::OpenStartupEntry(
+                primary.clone(),
+            )],
+        );
+
+        assert_eq!(app.tab, Tab::Startup);
+        assert!(app.startup.query.is_empty());
+        assert_eq!(
+            app.startup.filters,
+            crate::state::startup::StartupFilters::default()
+        );
+        assert_eq!(app.startup.focused.as_deref(), Some(primary.as_str()));
+        assert_eq!(app.startup.scroll_to.as_deref(), Some(primary.as_str()));
+        assert_eq!(app.startup.focused_row(), Some(0));
+        assert!(app.startup.focused_entry().is_some());
+        let status = app.status.as_ref().expect("the jump updates the status");
+        assert!(!status.error);
+        assert!(status.text.contains("Acme Main"));
+        assert!(status.text.contains("cleared filters"));
+    }
+
+    #[test]
+    fn startup_app_action_jumps_to_apps_relaxes_conflicts_and_scrolls() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx) = test_app(&ctx);
+        let mut acme = AppEntry::new("app-acme", "Acme", AppSource::Registry);
+        acme.install_location = Some(std::path::PathBuf::from(r"C:\Apps\Acme"));
+        let other = AppEntry::new("app-other", "Other", AppSource::Msi);
+        event_tx
+            .send(GuiEvent::AppsLoaded(rbu_core::DiscoveryReport {
+                apps: vec![acme, other],
+                failures: Vec::new(),
+            }))
+            .unwrap();
+        app.drain_events(&ctx);
+        let linked = startup_entry("Acme", r"C:\Apps\Acme\acme.exe", false);
+        event_tx
+            .send(GuiEvent::StartupLoaded(StartupListing {
+                entries: vec![linked],
+                failures: Vec::new(),
+            }))
+            .unwrap();
+        app.drain_events(&ctx);
+
+        app.tab = Tab::Startup;
+        app.model.search = "no-such-app".to_owned();
+        app.model.filters = crate::state::filters::Filters {
+            sources: vec![AppSource::Msi],
+            drives: vec!['Z'],
+            unsigned_only: true,
+            show_store: false,
+            show_orphaned: false,
+            ..crate::state::filters::Filters::default()
+        };
+        app.model.recompute();
+        assert!(app.model.row_index("app-acme").is_none());
+
+        app.apply_startup_actions(
+            &ctx,
+            vec![crate::ui::startup::StartupAction::GoToApp {
+                app_id: "app-acme".to_owned(),
+            }],
+        );
+
+        assert_eq!(app.tab, Tab::Applications);
+        assert_eq!(app.model.focused.as_deref(), Some("app-acme"));
+        let request = app
+            .scroll_to_focused
+            .as_ref()
+            .expect("the jump requests a scroll");
+        assert_eq!(request.id, "app-acme");
+        assert!(request.align.is_some(), "explicit jumps center the row");
+        assert!(app.model.search.is_empty());
+        assert!(app.model.filters.sources.is_empty());
+        assert!(app.model.filters.drives.is_empty());
+        assert!(!app.model.filters.unsigned_only);
+        assert!(
+            !app.model.filters.show_store && !app.model.filters.show_orphaned,
+            "filters that did not hide the target stay untouched"
+        );
+        assert!(app.model.row_index("app-acme").is_some());
+        let status = app.status.as_ref().expect("the jump updates the status");
+        assert!(!status.error);
+        assert!(status.text.contains("Acme"));
+        assert!(status.text.contains("cleared filters"));
+    }
+
+    #[test]
     fn window_target_selects_focuses_and_never_uninstalls() {
         let ctx = egui::Context::default();
         let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
@@ -1504,6 +1782,42 @@ mod tests {
             .completion_decision(&finished)
             .expect("a completed run with partial failures must still alert");
         assert!(decision.flash && decision.chime);
+        drop(event_tx);
+    }
+
+    #[test]
+    fn aborted_force_and_appx_runs_never_flash_or_chime() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx, _command_rx) = test_app_with_commands(&ctx);
+        app.flash_taskbar = true;
+        app.completion_chime = true;
+
+        for (installer_type, name) in [
+            (rbu_core::InstallerType::Unknown, "Force App"),
+            (rbu_core::InstallerType::AppX, "Store App"),
+        ] {
+            assert!(app
+                .completion_decision(&QueueEvent::Started {
+                    total: 1,
+                    dry_run: false,
+                })
+                .is_none());
+            let aborted = QueueEvent::Finished {
+                summary: rbu_core::QueueSummary {
+                    results: vec![rbu_core::QueueResult::new(
+                        "app",
+                        name,
+                        installer_type,
+                        rbu_core::QueueItemStatus::Cancelled,
+                    )],
+                    aborted: true,
+                },
+            };
+            assert!(
+                app.completion_decision(&aborted).is_none(),
+                "{name} abort must neither flash nor chime"
+            );
+        }
         drop(event_tx);
     }
 
@@ -1825,5 +2139,171 @@ mod tests {
         assert!(settled_texts
             .iter()
             .any(|(text, _)| text == "Unknown publisher"));
+    }
+
+    #[test]
+    fn pinned_active_filter_chips_remove_filters_and_recompute_model_immediately() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let (mut app, _event_tx, _command_rx) = test_app_with_commands(&ctx);
+        app.theme = ThemeSetting::Light;
+        app.engine_ready = true;
+        app.apps_loaded = true;
+        app.tab = Tab::Applications;
+        app.show_treemap = false;
+        let mut alpha = AppEntry::new("alpha", "Alpha", AppSource::Registry);
+        alpha.install_location = Some(r"C:\Apps\Alpha".into());
+        alpha.certificate_status = rbu_core::CertificateStatus::Unsigned;
+        let mut beta = AppEntry::new("beta", "Beta", AppSource::Registry);
+        beta.install_location = Some(r"D:\Apps\Beta".into());
+        beta.certificate_status = rbu_core::CertificateStatus::Unsigned;
+        let mut gamma = AppEntry::new("gamma", "Gamma", AppSource::Registry);
+        gamma.install_location = Some(r"C:\Apps\Gamma".into());
+        gamma.certificate_status = rbu_core::CertificateStatus::Valid;
+        let mut delta = AppEntry::new("delta", "Delta", AppSource::Msi);
+        delta.install_location = Some(r"C:\Apps\Delta".into());
+        delta.certificate_status = rbu_core::CertificateStatus::Unsigned;
+        app.model.set_apps(vec![alpha, beta, gamma, delta]);
+        app.model.filters.sources = vec![AppSource::Registry];
+        app.model.filters.drives = vec!['C'];
+        app.model.filters.unsigned_only = true;
+        app.model.recompute();
+        assert_eq!(app.model.visible_count(), 1);
+        assert_eq!(app.model.filters.active_count(), 3);
+
+        app.sidebar_collapsed = true;
+        let _ = run_app_frame(&ctx, &mut app, Vec::new());
+        let output = run_app_frame(&ctx, &mut app, Vec::new());
+        let painted = crate::test_support::texts(&output.shapes);
+        for expected in [
+            "Active filters",
+            "Drive: C:\\  ×",
+            "Source: Registry  ×",
+            "Unsigned  ×",
+            "Clear all",
+        ] {
+            assert!(
+                painted.iter().any(|(text, _)| text == expected),
+                "pinned app chip {expected:?} missing while sidebar collapsed: {painted:?}"
+            );
+        }
+
+        let drive_chip = painted_text_center(&output, "Drive: C:\\  ×");
+        let _ = click_at(&ctx, &mut app, drive_chip, egui::PointerButton::Primary);
+        assert!(app.model.filters.drives.is_empty());
+        assert_eq!(
+            app.model.visible_count(),
+            2,
+            "clearing the drive chip must immediately recompute the view model"
+        );
+        assert!(app.settings_dirty);
+        let after_drive = run_app_frame(&ctx, &mut app, Vec::new());
+        let after_drive_texts = crate::test_support::texts(&after_drive.shapes);
+        assert!(!after_drive_texts
+            .iter()
+            .any(|(text, _)| text.starts_with("Drive: C:")));
+        assert!(after_drive_texts
+            .iter()
+            .any(|(text, _)| text == "Source: Registry  ×"));
+
+        let unsigned_chip = painted_text_center(&after_drive, "Unsigned  ×");
+        let _ = click_at(&ctx, &mut app, unsigned_chip, egui::PointerButton::Primary);
+        assert!(!app.model.filters.unsigned_only);
+        assert_eq!(app.model.visible_count(), 3);
+        let after_unsigned = run_app_frame(&ctx, &mut app, Vec::new());
+        let after_unsigned_texts = crate::test_support::texts(&after_unsigned.shapes);
+        assert!(!after_unsigned_texts
+            .iter()
+            .any(|(text, _)| text == "Unsigned  ×"));
+        assert!(after_unsigned_texts
+            .iter()
+            .any(|(text, _)| text == "Clear all"));
+
+        let clear_all = painted_text_center(&after_unsigned, "Clear all");
+        let _ = click_at(&ctx, &mut app, clear_all, egui::PointerButton::Primary);
+        assert_eq!(app.model.filters, Default::default());
+        assert_eq!(
+            app.model.visible_count(),
+            4,
+            "Clear all must immediately restore the unfiltered view model"
+        );
+        let cleared = run_app_frame(&ctx, &mut app, Vec::new());
+        let cleared_texts = crate::test_support::texts(&cleared.shapes);
+        assert!(!cleared_texts
+            .iter()
+            .any(|(text, _)| text == "Active filters"));
+    }
+
+    #[test]
+    fn component_toggles_lazy_load_only_requested_source_and_preserve_table_filters() {
+        let ctx = egui::Context::default();
+        let (mut app, event_tx, command_rx) = test_app_with_commands(&ctx);
+        let existing = AppEntry::new("reg:keep", "Existing App", AppSource::Registry);
+        app.model.set_apps(vec![existing.clone()]);
+        app.model.filters.hide_system = true;
+        app.model.filters.show_store = true;
+        app.apps_loaded = true;
+        app.engine_ready = true;
+
+        // Turning on only Windows features asks only for that provider.
+        app.model.filters.show_windows_features = true;
+        let expected_filters = app.model.filters.clone();
+        app.sync_windows_component_filters();
+        assert!(app.windows_features_loading);
+        assert!(!app.windows_updates_loading);
+        match command_rx.try_recv() {
+            Ok(GuiCommand::LoadWindowsComponent {
+                source: AppSource::WindowsFeature,
+            }) => {}
+            _ => panic!("toggling Windows features must lazily request that provider"),
+        }
+        assert_eq!(app.model.apps.len(), 1, "existing table stays loaded");
+        assert_eq!(app.model.filters, expected_filters);
+
+        let feature = AppEntry::new("winfeature:NetFx3", "NetFx3", AppSource::WindowsFeature);
+        event_tx
+            .send(GuiEvent::WindowsComponentsLoaded {
+                source: AppSource::WindowsFeature,
+                report: rbu_core::DiscoveryReport {
+                    apps: vec![existing.clone(), feature.clone()],
+                    failures: Vec::new(),
+                },
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.windows_features_loading);
+        assert!(app.windows_features_loaded);
+        assert_eq!(app.model.apps.len(), 2);
+        assert!(app.model.app("reg:keep").is_some());
+        assert!(app.model.app("winfeature:NetFx3").is_some());
+        assert_eq!(app.model.filters, expected_filters);
+
+        // The second toggle requests only Windows updates.
+        app.model.filters.show_windows_updates = true;
+        let expected_filters = app.model.filters.clone();
+        app.sync_windows_component_filters();
+        assert!(app.windows_updates_loading);
+        match command_rx.try_recv() {
+            Ok(GuiCommand::LoadWindowsComponent {
+                source: AppSource::WindowsUpdate,
+            }) => {}
+            _ => panic!("toggling Windows updates must lazily request only that provider"),
+        }
+        let update = AppEntry::new("winupdate:KB5043076", "KB5043076", AppSource::WindowsUpdate);
+        event_tx
+            .send(GuiEvent::WindowsComponentsLoaded {
+                source: AppSource::WindowsUpdate,
+                report: rbu_core::DiscoveryReport {
+                    apps: vec![existing, feature, update],
+                    failures: Vec::new(),
+                },
+            })
+            .unwrap();
+        app.drain_events(&ctx);
+        assert!(!app.windows_updates_loading);
+        assert!(app.windows_updates_loaded);
+        assert_eq!(app.model.apps.len(), 3);
+        assert_eq!(app.model.filters, expected_filters);
     }
 }

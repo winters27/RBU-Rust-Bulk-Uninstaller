@@ -21,6 +21,15 @@ struct UninstallOutput {
     junk: Option<JunkReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     preset: Option<PresetOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quirks: Option<Vec<QuirkOutput>>,
+}
+
+#[derive(Serialize)]
+struct QuirkOutput {
+    app_id: String,
+    #[serde(flatten)]
+    info: rbu_core::QuirkInfo,
 }
 
 #[derive(Serialize)]
@@ -59,7 +68,11 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
     } else {
         None
     };
-    let discovered = context.discovery().discover();
+    let (include_windows_features, include_windows_updates) =
+        uninstall_windows_component_scope(&args, target_ids.as_deref().unwrap_or(&[]));
+    let discovered = context
+        .discovery_with_options(include_windows_features, include_windows_updates)
+        .discover();
     for failure in &discovered.failures {
         eprintln!("warning: {}: {}", failure.provider, failure.message);
     }
@@ -152,6 +165,7 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
     } else {
         selected.iter().cloned().partition(can_run_noninteractive)
     };
+    let dry_run_quirks = args.dry_run.then(|| quirk_outputs(&eligible));
 
     let had_eligible = !eligible.is_empty();
     let mut summary = if had_eligible {
@@ -204,13 +218,132 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
                 }),
                 junk,
                 preset: preset_output,
+                quirks: dry_run_quirks,
             },
             true,
         )?;
     } else {
-        print_text_summary(&summary, cleanup_report.as_ref())?;
+        print_text_summary(&summary, cleanup_report.as_ref(), dry_run_quirks.as_deref())?;
     }
     Ok(status)
+}
+
+fn quirk_outputs(apps: &[rbu_core::AppEntry]) -> Vec<QuirkOutput> {
+    apps.iter()
+        .filter_map(|app| {
+            rbu_core::resolve_quirk(app).map(|quirk| QuirkOutput {
+                app_id: app.id.clone(),
+                info: quirk.info(),
+            })
+        })
+        .collect()
+}
+
+/// Which opt-in Windows component providers this uninstall must query.
+///
+/// Ordinary app uninstalls never pay WMI/CBS startup cost. A component
+/// provider is requested only when `--source` names it, an explicit target id
+/// uses its `winfeature:`/`winupdate:` prefix, or a preset/wildcard rule can
+/// select it.
+fn uninstall_windows_component_scope(args: &UninstallArgs, target_ids: &[String]) -> (bool, bool) {
+    match args.source {
+        Some(rbu_core::AppSource::WindowsFeature) => return (true, false),
+        Some(rbu_core::AppSource::WindowsUpdate) => return (false, true),
+        Some(_) => return (false, false),
+        None => {}
+    }
+
+    let mut scope = (false, false);
+    for id in target_ids {
+        merge_component_scope(&mut scope, target_id_scope(id));
+    }
+    if let Some(path) = args.preset.as_deref() {
+        merge_component_scope(&mut scope, preset_file_scope(path));
+    }
+    scope
+}
+
+fn merge_component_scope(target: &mut (bool, bool), source: (bool, bool)) {
+    target.0 |= source.0;
+    target.1 |= source.1;
+}
+
+fn target_id_scope(raw: &str) -> (bool, bool) {
+    let value = raw.trim().to_ascii_lowercase();
+    let mut features = value.starts_with("winfeature:");
+    let mut updates = value.starts_with("winupdate:");
+    if value.contains('*') || value.contains('?') {
+        if value.contains("winfeature") {
+            features = true;
+        } else if value.contains("winupdate") {
+            updates = true;
+        } else {
+            features = true;
+            updates = true;
+        }
+    }
+    (features, updates)
+}
+
+fn text_component_hint(raw: &str) -> (bool, bool) {
+    let value = raw.to_ascii_lowercase();
+    let features = value.contains("windows feature")
+        || value.contains("windows-feature")
+        || value.contains("winfeature:")
+        || value.contains("windowsfeature");
+    let updates = value.contains("windows update")
+        || value.contains("windows-update")
+        || value.contains("winupdate:")
+        || value.contains("windowsupdate")
+        || value.trim_start().starts_with("kb");
+    (features, updates)
+}
+
+fn source_scope(raw: &str) -> (bool, bool) {
+    let compact: String = raw
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    (compact == "windowsfeature", compact == "windowsupdate")
+}
+
+fn rbul_preset_scope(preset: &rbu_core::RbulPreset) -> (bool, bool) {
+    let mut scope = (false, false);
+    for reference in &preset.apps {
+        if let Some(source) = reference.source.as_deref() {
+            merge_component_scope(&mut scope, source_scope(source));
+        }
+        merge_component_scope(&mut scope, target_id_scope(&reference.id));
+        merge_component_scope(&mut scope, text_component_hint(&reference.name));
+    }
+    let filters = &preset.filters;
+    for source in &filters.sources {
+        merge_component_scope(&mut scope, source_scope(source));
+    }
+    for id in &filters.ids {
+        merge_component_scope(&mut scope, target_id_scope(id));
+    }
+    for name in filters.names.iter().chain(filters.publishers.iter()) {
+        merge_component_scope(&mut scope, text_component_hint(name));
+    }
+    // Filter rules without a source/name/id restriction can match every app;
+    // only a source/name hint above proves a Windows component is wanted.
+    scope
+}
+
+fn preset_file_scope(path: &Path) -> (bool, bool) {
+    let is_bcul = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("bcul"));
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (false, false);
+    };
+    if is_bcul {
+        return text_component_hint(&text);
+    }
+    rbu_core::parse_preset_json(&text).map_or((false, false), |preset| rbul_preset_scope(&preset))
 }
 
 fn resolve_targets(targets: &[String], json: bool) -> Result<Vec<String>, CommandError> {
@@ -574,7 +707,16 @@ fn status_for(
 fn print_text_summary(
     summary: &QueueSummary,
     cleanup: Option<&CleanupReport>,
+    quirks: Option<&[QuirkOutput]>,
 ) -> Result<(), CommandError> {
+    output::print_text(&render_text_summary(summary, cleanup, quirks))
+}
+
+fn render_text_summary(
+    summary: &QueueSummary,
+    cleanup: Option<&CleanupReport>,
+    quirks: Option<&[QuirkOutput]>,
+) -> String {
     let mut text = String::from("STATUS\tAPP_ID\tNAME\tMESSAGE\n");
     for result in &summary.results {
         text.push_str(&format!(
@@ -584,6 +726,18 @@ fn print_text_summary(
             output::cell(&result.display_name),
             output::cell(result.message.as_deref().unwrap_or("")),
         ));
+    }
+    if let Some(quirks) = quirks.filter(|quirks| !quirks.is_empty()) {
+        text.push_str("\nQUIRK\tAPP_ID\tID\tLABEL\tNOTE\n");
+        for quirk in quirks {
+            text.push_str(&format!(
+                "quirk\t{}\t{}\t{}\t{}\n",
+                output::cell(&quirk.app_id),
+                output::cell(&quirk.info.id),
+                output::cell(&quirk.info.label),
+                output::cell(quirk.info.user_note.as_deref().unwrap_or("")),
+            ));
+        }
     }
     if let Some(cleanup) = cleanup {
         text.push_str("\nCLEANUP\tKIND\tDISPLAY\tMESSAGE\n");
@@ -614,7 +768,7 @@ fn print_text_summary(
             text.push_str(&format!("\nregistry backup: {}\n", directory.display()));
         }
     }
-    output::print_text(&text)
+    text
 }
 
 #[cfg(test)]
@@ -668,6 +822,53 @@ mod tests {
         };
         assert!(junk_partition(&apps, &summary, false).0.is_empty());
         assert_eq!(junk_partition(&apps, &summary, true).0.len(), 1);
+    }
+
+    #[test]
+    fn dry_run_quirks_are_rendered_in_text_and_json_only_when_matched() {
+        let mut matched =
+            rbu_core::AppEntry::new("inno-demo", "Inno Demo", rbu_core::AppSource::Registry);
+        matched.uninstall_string = Some(r#""C:\Demo\unins000.exe""#.into());
+        let plain = app("plain-demo");
+
+        let quirks = quirk_outputs(&[matched.clone(), plain.clone()]);
+        assert_eq!(quirks.len(), 1);
+        assert_eq!(quirks[0].info.id, "inno-setup");
+        assert_eq!(quirks[0].info.label, "Inno Setup");
+
+        let summary = QueueSummary {
+            results: vec![
+                result("inno-demo", QueueItemStatus::DryRun),
+                result("plain-demo", QueueItemStatus::DryRun),
+            ],
+            aborted: false,
+        };
+        let text = render_text_summary(&summary, None, Some(&quirks));
+        assert!(text.contains("QUIRK\tAPP_ID\tID\tLABEL\tNOTE"));
+        assert!(text.contains("inno-setup"), "{text}");
+        assert!(text.contains("Inno Setup"), "{text}");
+        assert!(
+            text.contains("Inno Setup uninstaller: appends missing /VERYSILENT"),
+            "{text}"
+        );
+
+        let json = serde_json::to_value(UninstallOutput {
+            uninstall: summary,
+            cleanup: None,
+            junk: None,
+            preset: None,
+            quirks: Some(quirks),
+        })
+        .unwrap();
+        assert_eq!(json["quirks"][0]["app_id"], "inno-demo");
+        assert_eq!(json["quirks"][0]["id"], "inno-setup");
+        assert_eq!(json["quirks"][0]["label"], "Inno Setup");
+        assert!(json["quirks"][0]["user_note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("/VERYSILENT"));
+
+        assert!(quirk_outputs(&[plain]).is_empty());
     }
 
     #[test]
@@ -928,6 +1129,87 @@ mod tests {
         assert_eq!(
             status_for(&QueueSummary::default(), Some(&view.report), false),
             ExitStatus::Reboot
+        );
+    }
+
+    fn plain_uninstall_args() -> UninstallArgs {
+        UninstallArgs {
+            targets: vec!["app-1".into()],
+            preset: None,
+            source: None,
+            quiet: false,
+            remove_junk: None,
+            include_app_data: false,
+            restore_point: false,
+            kill_locking: false,
+            delete_on_reboot: false,
+            dry_run: false,
+            json: false,
+        }
+    }
+
+    #[test]
+    fn uninstall_only_queries_windows_components_when_targeted() {
+        let args = plain_uninstall_args();
+        assert_eq!(
+            uninstall_windows_component_scope(&args, &["app-1".into()]),
+            (false, false)
+        );
+
+        assert_eq!(
+            uninstall_windows_component_scope(&args, &["winfeature:NetFx3".into()]),
+            (true, false)
+        );
+        assert_eq!(
+            uninstall_windows_component_scope(&args, &["winupdate:KB5043076".into()]),
+            (false, true)
+        );
+        assert_eq!(
+            uninstall_windows_component_scope(&args, &["win*".into()]),
+            (true, true)
+        );
+
+        let mut by_source = plain_uninstall_args();
+        by_source.source = Some(rbu_core::AppSource::WindowsFeature);
+        assert_eq!(
+            uninstall_windows_component_scope(&by_source, &[]),
+            (true, false)
+        );
+
+        let mut ordinary_source = plain_uninstall_args();
+        ordinary_source.source = Some(rbu_core::AppSource::Registry);
+        assert_eq!(
+            uninstall_windows_component_scope(
+                &ordinary_source,
+                &["winfeature:NetFx3".into(), "winupdate:KB5043076".into()]
+            ),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn uninstall_preset_scope_detects_component_sources_and_ids() {
+        let preset = |source: Option<&str>, ids: Vec<&str>| rbu_core::RbulPreset {
+            version: 1,
+            name: None,
+            filters: rbu_core::PresetFilters {
+                ids: ids.into_iter().map(str::to_owned).collect(),
+                sources: source.map(str::to_owned).into_iter().collect(),
+                ..rbu_core::PresetFilters::default()
+            },
+            apps: Vec::new(),
+        };
+        assert_eq!(
+            rbul_preset_scope(&preset(None, vec!["app-1"])),
+            (false, false)
+        );
+        assert_eq!(
+            rbul_preset_scope(&preset(Some("windows-feature"), Vec::new())),
+            (true, false)
+        );
+        assert_eq!(
+            rbul_preset_scope(&preset(None, vec!["winupdate:KB5043076"])),
+            (false, true)
         );
     }
 }

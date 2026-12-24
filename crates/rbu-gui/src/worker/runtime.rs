@@ -18,7 +18,7 @@ use rbu_core::providers::{
 use rbu_core::runner::{ProcessControl, ProcessLauncher, Sleeper, SystemSleeper};
 use rbu_core::signature::SignatureVerification;
 use rbu_core::{
-    AppProvider, CleanupEngine, CleanupOptions, DiscoveryEngine, DiscoveryOptions,
+    AppProvider, AppSource, CleanupEngine, CleanupOptions, DiscoveryEngine, DiscoveryOptions,
     InstallerHeuristics, StartupManager, StartupStore, SystemPaths,
 };
 use rbu_win32::{
@@ -37,6 +37,9 @@ pub struct GuiRuntime {
     pub remover: Arc<dyn FileRemover>,
     pub writer: Arc<dyn FileWriter>,
     pub discovery: DiscoveryEngine,
+    custom_portable_folders: Vec<PathBuf>,
+    include_windows_features: bool,
+    include_windows_updates: bool,
     pub startup: StartupManager,
     pub known_folder_failures: Vec<(KnownFolder, KnownFolderError)>,
     pub launcher: Arc<dyn ProcessLauncher>,
@@ -65,7 +68,8 @@ impl GuiRuntime {
         let writer: Arc<dyn FileWriter> = Arc::new(RealFileWriter);
 
         let verifier: Arc<dyn SignatureVerifier> = Arc::new(Win32SignatureVerifier::new());
-        let discovery = build_discovery_engine(&fs, &registry, &verifier, &paths, &[]);
+        let discovery =
+            build_discovery_engine(&fs, &registry, &verifier, &paths, &[], false, false);
 
         let store: Arc<dyn StartupStore> = Arc::new(Win32StartupStore::new(&paths));
         let startup = StartupManager::new(store);
@@ -82,6 +86,9 @@ impl GuiRuntime {
             remover,
             writer,
             discovery,
+            custom_portable_folders: Vec::new(),
+            include_windows_features: false,
+            include_windows_updates: false,
             startup,
             known_folder_failures,
             launcher: Arc::new(Win32ProcessLauncher),
@@ -111,13 +118,53 @@ impl GuiRuntime {
     /// Rebuild discovery with a new set of custom portable folders. The next
     /// scan (driven by the worker) then includes them in the orphan pass.
     pub fn set_portable_folders(&mut self, folders: &[PathBuf]) {
+        self.custom_portable_folders = folders.to_vec();
+        self.rebuild_discovery();
+    }
+
+    /// Update which optional Windows component providers the next full scan
+    /// includes. Unchanged flags keep the existing engine untouched.
+    pub fn set_windows_component_filters(&mut self, include_features: bool, include_updates: bool) {
+        if self.include_windows_features == include_features
+            && self.include_windows_updates == include_updates
+        {
+            return;
+        }
+        self.include_windows_features = include_features;
+        self.include_windows_updates = include_updates;
+        self.rebuild_discovery();
+    }
+
+    fn rebuild_discovery(&mut self) {
         self.discovery = build_discovery_engine(
             &self.fs,
             &self.registry,
             &self.signature_verifier,
             &self.paths,
-            folders,
+            &self.custom_portable_folders,
+            self.include_windows_features,
+            self.include_windows_updates,
         );
+    }
+
+    /// Lazily discover one opted-in Windows component provider without
+    /// re-running the application providers or paying for the other component.
+    pub fn discover_windows_component(
+        &self,
+        source: AppSource,
+    ) -> Option<rbu_core::DiscoveryReport> {
+        let provider = windows_component_provider(source, &self.registry, &self.paths)?;
+        let options = DiscoveryOptions {
+            verify_signatures: false,
+            scan_orphans: false,
+            include_windows_features: false,
+            include_windows_updates: false,
+        };
+        Some(
+            DiscoveryEngine::new(vec![provider], None, None, options)
+                .with_heuristics(InstallerHeuristics::new(self.fs.clone()))
+                .discover(),
+        )
     }
 
     pub fn junk_scanner(&self) -> JunkScanner {
@@ -186,8 +233,10 @@ fn build_discovery_engine(
     signature_verifier: &Arc<dyn SignatureVerifier>,
     paths: &SystemPaths,
     custom_folders: &[PathBuf],
+    include_windows_features: bool,
+    include_windows_updates: bool,
 ) -> DiscoveryEngine {
-    let providers: Vec<Box<dyn AppProvider>> = vec![
+    let mut providers: Vec<Box<dyn AppProvider>> = vec![
         Box::new(RegistryAppProvider::new(registry.clone())),
         Box::new(MsiAppProvider::new(Arc::new(Win32MsiProducts::new()))),
         Box::new(AppxAppProvider::new(Arc::new(Win32AppxPackages::new()))),
@@ -208,24 +257,94 @@ fn build_discovery_engine(
         Box::new(GogAppProvider::new(registry.clone())),
         Box::new(EaAppProvider::new(registry.clone())),
         Box::new(UbisoftAppProvider::new(registry.clone())),
-        Box::new(WindowsFeatureProvider::new(
+    ];
+    let options = DiscoveryOptions {
+        // The background enrichment pool verifies signatures off the UI path.
+        verify_signatures: false,
+        scan_orphans: true,
+        include_windows_features,
+        include_windows_updates,
+    };
+    if include_windows_features {
+        providers.push(Box::new(WindowsFeatureProvider::new(
             Arc::new(Win32OptionalFeatures::new()),
             paths.windows_dir.clone(),
-        )),
-        Box::new(WindowsUpdateProvider::new(
+        )));
+    }
+    if include_windows_updates {
+        providers.push(Box::new(WindowsUpdateProvider::new(
             Arc::new(Win32WindowsUpdates::new(registry.clone())),
             paths.windows_dir.clone(),
-        )),
-    ];
+        )));
+    }
     let orphan = OrphanScanner::new_with_custom_dirs(fs.clone(), paths, custom_folders.to_vec())
         .with_services(registry.clone());
     let signatures = SignatureVerification::new(fs.clone(), signature_verifier.clone());
     let heuristics = InstallerHeuristics::new(fs.clone());
-    DiscoveryEngine::new(
-        providers,
-        Some(orphan),
-        Some(signatures),
-        DiscoveryOptions::default(),
-    )
-    .with_heuristics(heuristics)
+    DiscoveryEngine::new(providers, Some(orphan), Some(signatures), options)
+        .with_heuristics(heuristics)
+}
+
+fn windows_component_provider(
+    source: AppSource,
+    registry: &Arc<dyn RegistryReader>,
+    paths: &SystemPaths,
+) -> Option<Box<dyn AppProvider>> {
+    match source {
+        AppSource::WindowsFeature => Some(Box::new(WindowsFeatureProvider::new(
+            Arc::new(Win32OptionalFeatures::new()),
+            paths.windows_dir.clone(),
+        ))),
+        AppSource::WindowsUpdate => Some(Box::new(WindowsUpdateProvider::new(
+            Arc::new(Win32WindowsUpdates::new(registry.clone())),
+            paths.windows_dir.clone(),
+        ))),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_engine_skips_components_unless_requested() {
+        let paths = SystemPaths::default();
+        let registry: Arc<dyn RegistryReader> = Arc::new(Win32Registry::new());
+        let fs: Arc<dyn FileSystem> = Arc::new(RealFileSystem);
+        let verifier: Arc<dyn SignatureVerifier> = Arc::new(Win32SignatureVerifier::new());
+        let off = build_discovery_engine(&fs, &registry, &verifier, &paths, &[], false, false);
+        let names = off.provider_names();
+        assert!(!names.contains(&"windows-feature"));
+        assert!(!names.contains(&"windows-update"));
+        assert!(!off.options().verify_signatures);
+        assert_eq!(
+            windows_component_provider(AppSource::WindowsFeature, &registry, &paths)
+                .map(|p| p.name()),
+            Some("windows-feature")
+        );
+        assert_eq!(
+            windows_component_provider(AppSource::WindowsUpdate, &registry, &paths)
+                .map(|p| p.name()),
+            Some("windows-update")
+        );
+        assert!(windows_component_provider(AppSource::Registry, &registry, &paths).is_none());
+    }
+
+    #[test]
+    fn opting_in_builds_only_the_requested_component_provider() {
+        let paths = SystemPaths::default();
+        let registry: Arc<dyn RegistryReader> = Arc::new(Win32Registry::new());
+        let fs: Arc<dyn FileSystem> = Arc::new(RealFileSystem);
+        let verifier: Arc<dyn SignatureVerifier> = Arc::new(Win32SignatureVerifier::new());
+        let features = build_discovery_engine(&fs, &registry, &verifier, &paths, &[], true, false);
+        let names = features.provider_names();
+        assert!(names.contains(&"windows-feature"));
+        assert!(!names.contains(&"windows-update"));
+        let options = features.options();
+        assert!(
+            !options.verify_signatures,
+            "signatures stay off the startup sync path"
+        );
+    }
 }

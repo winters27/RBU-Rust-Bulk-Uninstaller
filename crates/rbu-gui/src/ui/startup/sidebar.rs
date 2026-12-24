@@ -8,7 +8,14 @@ use crate::state::startup::{scope_label, source_label, startup_source_index, STA
 use crate::ui::sidebar::{legend_row_optional, section_title, show_panel_shell, source_row_colors};
 use crate::ui::{chip_toned, pill_button};
 
-fn inactive_pill(tokens: &theme::Tokens) -> theme::PillColors {
+fn inactive_pill(tokens: &theme::Tokens, included: bool) -> theme::PillColors {
+    if !included {
+        return theme::PillColors {
+            fill: tokens.surface_subtle,
+            border: tokens.border,
+            text: tokens.text_faint,
+        };
+    }
     theme::PillColors {
         fill: egui::Color32::TRANSPARENT,
         border: tokens.border,
@@ -97,6 +104,7 @@ pub(crate) fn show_panel(
                     section_title(ui, "SCOPE");
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
+                        let filter_active = state.filters.scope.is_some();
                         for (scope, count, tooltip) in [
                             (StartupScope::User, counts.user, "Show only current-user entries"),
                             (
@@ -106,10 +114,11 @@ pub(crate) fn show_panel(
                             ),
                         ] {
                             let active = state.filters.scope == Some(scope);
+                            let included = !filter_active || active;
                             let colors = if active {
                                 tokens.startup_scope_pill(scope)
                             } else {
-                                inactive_pill(tokens)
+                                inactive_pill(tokens, included)
                             };
                             if pill_button(
                                 ui,
@@ -142,14 +151,18 @@ pub(crate) fn show_panel(
                         for source in STARTUP_SOURCES {
                             let label = source_label(source);
                             let full = source.label();
+                            let filter_active = state.filters.sources != 0;
                             let active = state.filters.source_active(source);
-                            let enabled = state.filters.sources == 0 || active;
+                            let included = !filter_active || active;
+                            let only_active = state.filters.source_is_only(source);
                             let count = counts.sources[startup_source_index(source)];
                             let (toggled, only) = source_row_colors(
                                 ui,
                                 label,
                                 tokens.startup_source_pill(source),
-                                enabled,
+                                included,
+                                filter_active,
+                                only_active,
                                 count,
                                 &format!("Toggle the {full} source filter"),
                                 &format!("{full} is excluded — click to include it"),

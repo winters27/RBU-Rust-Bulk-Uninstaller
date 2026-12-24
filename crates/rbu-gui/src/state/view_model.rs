@@ -8,11 +8,13 @@ use rbu_core::{
 };
 use time::Date;
 
-use crate::state::filters::{source_filter_index, AppTag, Filters, SOURCE_FILTERS};
+use crate::state::filters::{
+    invalid_uninstaller, source_filter_index, AppTag, Filters, SOURCE_FILTERS,
+};
 use crate::state::search_query::{PreparedSearchFields, SearchOptions, SearchQuery};
 use crate::state::settings::SearchEngine;
 use crate::state::sort::{sort_indices_prepared, source_label, SortKey, SortSpec};
-use crate::state::startup::StartupPresenceIndex;
+use crate::state::startup::{StartupLinkIndex, StartupPresence};
 use crate::state::table_nav::{range_bounds, step_row};
 
 /// Which rule a `Shift+Click` used, so the caller can report or log it.
@@ -108,10 +110,18 @@ pub struct AppListModel {
     /// Install locations of the last scan, for linking startup entries to the app
     /// that owns their executable.
     install_owners: InstallOwnerIndex,
-    /// Startup entries linked to installed apps, shown by the Boot column. Built
-    /// from the Startup listing plus `install_owners`, so it stays in sync after
-    /// rescans even when the Startup tab was never opened.
-    pub startup_presence: StartupPresenceIndex,
+    /// Bidirectional Startup ↔ App link index. Built from the Startup listing
+    /// plus `install_owners`, so it stays in sync after rescans even when the
+    /// Startup tab was never opened; Boot cells and Startup owner cells are
+    /// lookups only.
+    pub startup_links: StartupLinkIndex,
+}
+
+/// Result of revealing one app: `adjusted_filters` is true when search,
+/// visibility, or filter state had to be relaxed to bring the row on screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RevealOutcome {
+    pub adjusted_filters: bool,
 }
 
 impl AppListModel {
@@ -145,9 +155,9 @@ impl AppListModel {
             .enumerate()
             .map(|(index, app)| (app.id.clone(), index))
             .collect();
-        // Install owners may change with a new scan; the app refreshes the
-        // Boot-column map right after this call from the current listing.
-        self.startup_presence.clear();
+        // Install owners may change with a new scan; the app rebuilds the
+        // bidirectional link index right after this call from the current listing.
+        self.startup_links = StartupLinkIndex::default();
         self.apply_persisted_notes();
         self.rebuild_haystacks();
         self.app_drives = self.apps.iter().map(AppEntry::install_drive).collect();
@@ -500,7 +510,7 @@ impl AppListModel {
             &mut self.filtered_indices,
             &self.sort,
             &self.notes,
-            &self.startup_presence,
+            &self.startup_links,
             &self.search_index,
         );
         self.visible_flags.clear();
@@ -530,22 +540,23 @@ impl AppListModel {
         &self.install_owners
     }
 
-    /// Replace the Boot-column presence map (after a startup load, batch, or
-    /// rescan). Unknown app ids are harmless and never surface in the table.
-    pub fn set_startup_presence(&mut self, presence: StartupPresenceIndex) {
-        let changed = self.startup_presence != presence;
-        self.startup_presence = presence;
+    /// Replace the unified Startup ↔ App index (after a startup load, batch,
+    /// toggle, delete, or rescan). Unknown app ids never surface in the table.
+    pub fn set_startup_links(&mut self, links: StartupLinkIndex) {
+        let changed = self.startup_links != links;
+        self.startup_links = links;
         if changed && self.sort.key == SortKey::Boot {
             self.recompute();
         }
     }
 
+    pub fn startup_links(&self) -> &StartupLinkIndex {
+        &self.startup_links
+    }
+
     /// Boot-column state for one app; apps without a linked entry are `None`.
-    pub fn startup_presence(&self, app_id: &str) -> crate::state::startup::StartupPresence {
-        self.startup_presence
-            .get(app_id)
-            .copied()
-            .unwrap_or(crate::state::startup::StartupPresence::None)
+    pub fn startup_presence(&self, app_id: &str) -> StartupPresence {
+        self.startup_links.presence(app_id)
     }
 
     /// Apply one background Authenticode result without touching the manual
@@ -588,28 +599,117 @@ impl AppListModel {
         changed
     }
 
-    /// Brings `id` back on screen for "Go to app".
+    /// Brings `id` back on screen for "Go to app" without disturbing filters
+    /// that do not hide it.
     ///
-    /// The search field, the filter chips and the hidden flag are the only three
-    /// reasons an installed app can be off the list, so all three are cleared
-    /// before the row is focused: the view then shows the app the startup entry
-    /// belongs to with its Inspector open.
-    ///
-    /// Returns `false` when the app is no longer installed, leaving the current
+    /// Returns `None` when the app is no longer installed, leaving the current
     /// view untouched so the caller can report the dead end.
-    pub fn reveal(&mut self, id: &str) -> bool {
-        if self.app(id).is_none() {
-            return false;
+    pub fn reveal(&mut self, id: &str) -> Option<RevealOutcome> {
+        let (is_system, source, is_orphaned, is_invalid, drive, unsigned, tags_match) = {
+            let app = self.app(id)?;
+            let is_dead = self.dead_registry.contains(id);
+            let tags_match = self.filters.tag_filter.is_none_or(|tag| {
+                self.app_tags
+                    .get(id)
+                    .is_some_and(|tags| tags.contains(&tag))
+            });
+            (
+                app.is_system_component,
+                app.source,
+                app.is_orphaned || app.source == AppSource::Orphaned,
+                invalid_uninstaller(app) || is_dead,
+                app.install_drive(),
+                app.certificate_status == CertificateStatus::Unsigned,
+                tags_match,
+            )
+        };
+
+        let mut adjusted = false;
+        if self.show_hidden {
+            self.show_hidden = false;
+            adjusted = true;
         }
-        self.filters = Filters::default();
-        self.search.clear();
-        self.show_hidden = false;
-        self.selected_only = false;
-        self.hidden.remove(id);
-        self.invalidate_candidates();
-        self.recompute();
+        if self.hidden.remove(id) {
+            adjusted = true;
+        }
+        if self.selected_only && !self.selected.contains(id) {
+            self.selected_only = false;
+            adjusted = true;
+        }
+        if self.filters.hide_system && is_system {
+            self.filters.hide_system = false;
+            adjusted = true;
+        }
+        if !self.filters.show_store && source == AppSource::AppX {
+            self.filters.show_store = true;
+            adjusted = true;
+        }
+        if !self.filters.show_orphaned && is_orphaned {
+            self.filters.show_orphaned = true;
+            adjusted = true;
+        }
+        if !self.filters.show_windows_features && source == AppSource::WindowsFeature {
+            self.filters.show_windows_features = true;
+            adjusted = true;
+        }
+        if !self.filters.show_windows_updates && source == AppSource::WindowsUpdate {
+            self.filters.show_windows_updates = true;
+            adjusted = true;
+        }
+        if self.filters.invalid_only && !(is_orphaned || is_invalid) {
+            self.filters.invalid_only = false;
+            adjusted = true;
+        }
+        if self.filters.unsigned_only && !unsigned {
+            self.filters.unsigned_only = false;
+            adjusted = true;
+        }
+        if self.filters.protected_only && !self.protected.contains(id) {
+            self.filters.protected_only = false;
+            adjusted = true;
+        }
+        if !self.filters.sources.is_empty() && !self.filters.sources.contains(&source) {
+            self.filters.sources.clear();
+            adjusted = true;
+        }
+        if !self.filters.drives.is_empty() && !self.filters.matches_drive(drive) {
+            self.filters.clear_drives();
+            adjusted = true;
+        }
+        if self.filters.tag_filter.is_some() && !tags_match {
+            self.filters.tag_filter = None;
+            adjusted = true;
+        }
+
+        if adjusted {
+            self.invalidate_candidates();
+            self.recompute();
+        }
+        if !self.is_visible_id(id) && !self.search.is_empty() {
+            self.search.clear();
+            adjusted = true;
+            self.invalidate_candidates();
+            self.recompute();
+        }
+        if !self.is_visible_id(id) {
+            // Safety net for any future visibility predicate: never strand a
+            // navigation target behind a filter this function did not model.
+            self.filters = Filters::default();
+            self.search.clear();
+            self.show_hidden = false;
+            self.selected_only = false;
+            self.hidden.remove(id);
+            self.invalidate_candidates();
+            self.recompute();
+            adjusted = true;
+        }
+        if !self.is_visible_id(id) {
+            return None;
+        }
         self.focused = Some(id.to_owned());
-        self.row_index(id).is_some()
+        Some(RevealOutcome {
+            adjusted_filters: adjusted,
+        })
     }
 
     pub fn focused_app(&self) -> Option<&AppEntry> {
@@ -1430,7 +1530,7 @@ mod tests {
         model.filters.toggle_drive('C');
         model.recompute();
         assert_eq!(model.visible_count(), 3);
-        assert_eq!(model.filters.active_count(), 1);
+        assert_eq!(model.filters.active_count(), 2);
         assert!(model.row_index("Alpha").is_some());
         assert!(model.row_index("Unknown").is_none());
 
@@ -2096,23 +2196,40 @@ mod tests {
 
     #[test]
     fn boot_sort_reorders_when_startup_presence_arrives() {
-        use crate::state::startup::StartupPresence;
+        use crate::state::startup::StartupLinkIndex;
+        use rbu_core::{StartupEntry, StartupScope, StartupSource};
 
         let mut model = AppListModel::default();
-        model.set_apps(vec![
+        let mut apps = vec![
             AppEntry::new("none", "None", AppSource::Registry),
             AppEntry::new("disabled", "Disabled", AppSource::Registry),
             AppEntry::new("enabled", "Enabled", AppSource::Registry),
-        ]);
+        ];
+        for app in &mut apps {
+            app.install_location = Some(PathBuf::from(format!(r"C:\Apps\{}", app.id)));
+        }
+        model.set_apps(apps);
         model.sort = SortSpec {
             key: SortKey::Boot,
             ascending: true,
         };
         model.recompute();
-        model.set_startup_presence(BTreeMap::from([
-            ("disabled".to_owned(), StartupPresence::Disabled),
-            ("enabled".to_owned(), StartupPresence::Enabled(2)),
-        ]));
+        let entry = |name: &str, app: &str, enabled: bool| {
+            StartupEntry::new(
+                name,
+                format!(r"C:\Apps\{app}\{name}.exe"),
+                StartupSource::Run,
+                StartupScope::User,
+                enabled,
+                "HKCU\\...\\Run",
+            )
+        };
+        let entries = vec![
+            entry("disabled-one", "disabled", false),
+            entry("enabled-one", "enabled", true),
+            entry("enabled-two", "enabled", true),
+        ];
+        model.set_startup_links(StartupLinkIndex::build(&entries, model.install_owners()));
         assert_eq!(
             visible_ids(&model),
             vec!["enabled", "disabled", "none"],
@@ -2223,7 +2340,8 @@ mod tests {
         // The search, the chips and the hidden flag each hide the app on their own.
         model.set_search("beta".into());
         assert!(model.row_index(&alpha).is_none());
-        assert!(model.reveal(&alpha));
+        let outcome = model.reveal(&alpha).expect("revealed while filtered");
+        assert!(outcome.adjusted_filters);
         assert!(model.search.is_empty());
         assert_eq!(model.filters.active_count(), 0);
         assert_eq!(model.focused.as_deref(), Some(alpha.as_str()));
@@ -2232,7 +2350,8 @@ mod tests {
         // A hidden app is unhidden by the same jump.
         model.hide_apps(std::slice::from_ref(&alpha));
         assert!(model.row_index(&alpha).is_none());
-        assert!(model.reveal(&alpha));
+        let outcome = model.reveal(&alpha).expect("revealed while hidden");
+        assert!(outcome.adjusted_filters);
         assert!(model.row_index(&alpha).is_some());
         assert!(!model.is_hidden(&alpha));
         assert_eq!(model.focused.as_deref(), Some(alpha.as_str()));
@@ -2243,9 +2362,47 @@ mod tests {
         let mut model = model();
         model.set_search("alpha".into());
         let before = model.search.clone();
-        assert!(!model.reveal("gone:1"));
+        assert!(model.reveal("gone:1").is_none());
         assert_eq!(model.search, before, "a dead end must not clear the view");
         assert_eq!(model.focused, None);
+    }
+
+    #[test]
+    fn reveal_preserves_filters_that_do_not_hide_the_target() {
+        let mut model = model();
+        let alpha = id_of(&model, "Alpha");
+        model.filters.show_store = false;
+        model.filters.show_orphaned = false;
+        model.filters.show_windows_updates = true;
+        model.filters.sources = vec![AppSource::Msi];
+        model.filters.drives = vec!['Z'];
+        model.filters.unsigned_only = true;
+        model.toggle_selection("Beta");
+        model.selected_only = true;
+        model.set_search("no-such-app".into());
+        model.recompute();
+        assert!(model.row_index(&alpha).is_none());
+
+        let outcome = model.reveal(&alpha).expect("Alpha can be revealed");
+        assert!(outcome.adjusted_filters);
+        assert!(model.search.is_empty());
+        assert!(model.filters.sources.is_empty());
+        assert!(model.filters.drives.is_empty());
+        assert!(!model.filters.unsigned_only);
+        assert!(
+            !model.selected_only,
+            "selected-only view cleared for the target"
+        );
+        assert!(
+            !model.filters.show_store
+                && !model.filters.show_orphaned
+                && model.filters.show_windows_updates
+                && model.filters.hide_system,
+            "unrelated filters stay exactly as the user set them"
+        );
+        assert_eq!(model.focused.as_deref(), Some(alpha.as_str()));
+        let again = model.reveal(&alpha).expect("already visible");
+        assert!(!again.adjusted_filters);
     }
 
     #[test]

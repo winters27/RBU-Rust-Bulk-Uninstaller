@@ -104,7 +104,9 @@ pub(crate) fn source_row_colors(
     ui: &mut Ui,
     label: &str,
     active_colors: theme::PillColors,
-    enabled: bool,
+    included: bool,
+    filter_active: bool,
+    only_active: bool,
     count: usize,
     toggle_tooltip: &str,
     excluded_tooltip: &str,
@@ -112,44 +114,87 @@ pub(crate) fn source_row_colors(
     count_tooltip: &str,
 ) -> (bool, bool) {
     let tokens = *theme::tokens(ui);
-    let colors = if enabled {
-        active_colors
-    } else {
+    let selected = filter_active && included;
+    let colors = if !included {
         theme::PillColors {
             fill: tokens.surface_subtle,
             border: tokens.border,
             text: tokens.text_muted,
         }
-    };
-    let tooltip = if enabled {
-        toggle_tooltip
+    } else if selected {
+        theme::PillColors {
+            border: tokens.accent,
+            ..active_colors
+        }
     } else {
-        excluded_tooltip
+        active_colors
     };
+    let tooltip = if !included {
+        excluded_tooltip
+    } else {
+        toggle_tooltip
+    };
+    let row_width = ui.available_width();
     let mut toggled = false;
     let mut only = false;
-    ui.horizontal(|ui| {
-        if pill_button(ui, label, colors, enabled, tooltip).clicked() {
-            toggled = true;
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let only_response = ghost_button(ui, "Only").on_hover_text(only_tooltip);
-            only_response
-                .widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, only_tooltip));
-            if only_response.clicked() {
-                only = true;
+    let frame = egui::Frame::new()
+        .fill(if selected {
+            tokens.selection
+        } else {
+            egui::Color32::TRANSPARENT
+        })
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(2, 0));
+    let row = frame.show(ui, |ui| {
+        ui.set_min_width((row_width - 4.0).max(0.0));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if pill_button(ui, label, colors, selected, tooltip).clicked() {
+                toggled = true;
             }
-            ui.label(
-                RichText::new(count.to_string())
-                    .size(11.5)
-                    .monospace()
-                    .color(tokens.text_muted),
-            )
-            .on_hover_ui(|ui| {
-                ui.label(count_tooltip);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let only_response = if only_active {
+                    let active = theme::PillColors {
+                        fill: tokens.accent_soft,
+                        border: tokens.accent_border,
+                        text: tokens.accent_text,
+                    };
+                    pill_button(ui, "Only", active, true, only_tooltip)
+                } else {
+                    ghost_button(ui, "Only").on_hover_text(only_tooltip)
+                };
+                only_response
+                    .widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, only_tooltip));
+                if only_response.clicked() {
+                    only = true;
+                }
+                ui.label(
+                    RichText::new(count.to_string())
+                        .size(11.5)
+                        .monospace()
+                        .color(if included {
+                            tokens.text_muted
+                        } else {
+                            tokens.text_faint
+                        }),
+                )
+                .on_hover_ui(|ui| {
+                    ui.label(count_tooltip);
+                });
             });
         });
     });
+    if selected {
+        let rect = row.response.rect;
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                Pos2::new(rect.left(), rect.top() + 3.0),
+                Pos2::new(rect.left() + 3.0, rect.bottom() - 3.0),
+            ),
+            CornerRadius::same(1),
+            tokens.accent,
+        );
+    }
     (toggled, only)
 }
 
@@ -158,14 +203,18 @@ fn source_row(
     source: AppSource,
     label: &str,
     count: usize,
-    enabled: bool,
+    included: bool,
+    filter_active: bool,
+    only_active: bool,
 ) -> (bool, bool) {
     let tokens = *theme::tokens(ui);
     source_row_colors(
         ui,
         label,
         tokens.source_pill(source),
-        enabled,
+        included,
+        filter_active,
+        only_active,
         count,
         &format!("Toggle the {label} source filter"),
         &format!("{label} is excluded — click to include it"),
@@ -174,13 +223,23 @@ fn source_row(
     )
 }
 
-fn drive_row(ui: &mut Ui, label: &str, count: usize, bytes: u64, enabled: bool) -> (bool, bool) {
+fn drive_row(
+    ui: &mut Ui,
+    label: &str,
+    count: usize,
+    bytes: u64,
+    included: bool,
+    filter_active: bool,
+    only_active: bool,
+) -> (bool, bool) {
     let tokens = *theme::tokens(ui);
     source_row_colors(
         ui,
         label,
         tokens.drive_pill,
-        enabled,
+        included,
+        filter_active,
+        only_active,
         count,
         &format!("Toggle the {label} drive filter"),
         &format!("{label} is excluded — click to include it"),
@@ -524,10 +583,21 @@ pub fn show_panel(
                                 continue;
                             };
                             let label = source_label(*source);
+                            let filter_active = !model.filters.sources.is_empty();
                             let active = model.filters.sources.contains(source);
-                            let enabled = model.filters.sources.is_empty() || active;
+                            let included = !filter_active || active;
+                            let only_active =
+                                model.filters.sources.as_slice() == [*source] && active;
                             let (toggled, only) =
-                                source_row(ui, *source, label, counts[index], enabled);
+                                source_row(
+                                    ui,
+                                    *source,
+                                    label,
+                                    counts[index],
+                                    included,
+                                    filter_active,
+                                    only_active,
+                                );
                             if toggled {
                                 model.filters.toggle_source(*source);
                                 output.filters_changed = true;
@@ -553,14 +623,19 @@ pub fn show_panel(
                     for index in 0..drive_len {
                         let drive = model.detected_drives()[index];
                         let label = format!("{drive}:\\");
+                        let filter_active = !model.filters.drives.is_empty();
                         let active = model.filters.drives.contains(&drive);
-                        let enabled = model.filters.drives.is_empty() || active;
+                        let included = !filter_active || active;
+                        let only_active =
+                            model.filters.drives.as_slice() == [drive] && active;
                         let (toggled, only) = drive_row(
                             ui,
                             &label,
                             model.drive_count(drive),
                             model.drive_bytes(drive),
-                            enabled,
+                            included,
+                            filter_active,
+                            only_active,
                         );
                         if toggled {
                             model.filters.toggle_drive(drive);
@@ -743,7 +818,7 @@ mod tests {
     fn sidebar_animation_constants_and_bounds_match_plan() {
         assert_eq!(SIDEBAR_ANIM_ID, "rbu.sidebar.width");
         assert_eq!(SIDEBAR_COLLAPSE_ANIM_ID, "rbu.sidebar.collapse");
-        assert_eq!(SIDEBAR_WIDTH_DEFAULT, 240.0);
+        assert_eq!(SIDEBAR_WIDTH_DEFAULT, 252.0);
         assert_eq!(SIDEBAR_WIDTH_MIN, 200.0);
         assert_eq!(SIDEBAR_WIDTH_MAX, 320.0);
         assert_eq!(SIDEBAR_ANIMATION_SECONDS, 0.16);
@@ -1952,7 +2027,10 @@ mod tests {
                 let (_, colors) = painted_pill_for(&shapes, label)
                     .unwrap_or_else(|| panic!("{theme_setting:?}: missing {label} source pill"));
                 let expected = if source == AppSource::Registry {
-                    tokens.source_pill(source)
+                    theme::PillColors {
+                        border: tokens.accent,
+                        ..tokens.source_pill(source)
+                    }
                 } else {
                     muted
                 };
@@ -2066,5 +2144,253 @@ mod tests {
                 text: tokens.badge_signed_fg,
             }
         );
+    }
+
+    #[test]
+    fn active_source_row_paints_selection_tint_accent_bar_and_check_in_both_themes() {
+        use crate::test_support::{paint, THEMES};
+        use rbu_core::AppEntry;
+
+        for theme_setting in THEMES {
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let mut model = AppListModel::default();
+            let mut apps: Vec<AppEntry> = SOURCE_FILTERS
+                .iter()
+                .enumerate()
+                .map(|(index, (source, _))| {
+                    AppEntry::new(
+                        format!("active-source-{index}"),
+                        format!("Active Source App {index}"),
+                        *source,
+                    )
+                })
+                .collect();
+            if apps.is_empty() {
+                apps.push(AppEntry::new("fallback", "Fallback", AppSource::Registry));
+            }
+            model.set_apps(apps);
+            model.filters.sources = vec![AppSource::Registry];
+            model.recompute();
+            let mut width = SIDEBAR_WIDTH_DEFAULT;
+            let mut collapsed = false;
+            let mut focus = false;
+            let shapes = paint(960.0, 1400.0, theme_setting, |ui| {
+                let _ = show_panel(
+                    ui,
+                    &mut model,
+                    Id::new(("sidebar-active-row-test", theme_setting as u8)),
+                    &mut focus,
+                    &mut width,
+                    &mut collapsed,
+                    false,
+                    &mut GroupBy::default(),
+                );
+            });
+            let (pill, colors) = painted_pill_for(&shapes, source_label(AppSource::Registry))
+                .expect("Registry pill");
+            assert_eq!(
+                colors.border, tokens.accent,
+                "{theme_setting:?}: bright border"
+            );
+            assert!(
+                shapes.iter().any(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) => {
+                        rect.fill == tokens.selection
+                            && rect.rect.contains(pill.center())
+                            && rect.rect.width() > pill.width()
+                    }
+                    _ => false,
+                }),
+                "{theme_setting:?}: active source row lacks its selection tint"
+            );
+            assert!(
+                shapes.iter().any(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) => {
+                        rect.fill == tokens.accent
+                            && (rect.rect.width() - 3.0).abs() < 0.01
+                            && rect
+                                .rect
+                                .contains(Pos2::new(rect.rect.center().x, pill.center().y))
+                    }
+                    _ => false,
+                }),
+                "{theme_setting:?}: active source row lacks its left accent bar"
+            );
+            let check_strokes = shapes
+                .iter()
+                .filter(|clipped| match &clipped.shape {
+                    egui::Shape::LineSegment { points, stroke }
+                        if stroke.color == colors.text && (stroke.width - 1.4).abs() < 0.01 =>
+                    {
+                        pill.contains(points[0]) && pill.contains(points[1])
+                    }
+                    _ => false,
+                })
+                .count();
+            assert!(
+                check_strokes >= 2,
+                "{theme_setting:?}: active source pill lacks its check indicator"
+            );
+        }
+    }
+
+    #[test]
+    fn active_windows_component_pills_clear_count_and_only_in_both_themes() {
+        use crate::test_support::{paint, THEMES};
+        use rbu_core::AppEntry;
+
+        for theme_setting in THEMES {
+            let mut model = AppListModel::default();
+            model.filters.show_windows_features = true;
+            model.filters.show_windows_updates = true;
+            let apps = SOURCE_FILTERS
+                .iter()
+                .enumerate()
+                .map(|(index, (source, _))| {
+                    AppEntry::new(
+                        format!("windows-component-{index}"),
+                        format!("Windows Component App {index}"),
+                        *source,
+                    )
+                })
+                .collect();
+            model.set_apps(apps);
+            model.filters.sources = vec![AppSource::WindowsFeature];
+            model.recompute();
+            let mut width = SIDEBAR_WIDTH_DEFAULT;
+            let mut collapsed = false;
+            let mut focus = false;
+            let shapes = paint(960.0, 1400.0, theme_setting, |ui| {
+                let _ = show_panel(
+                    ui,
+                    &mut model,
+                    Id::new(("sidebar-windows-crowding-test", theme_setting as u8)),
+                    &mut focus,
+                    &mut width,
+                    &mut collapsed,
+                    false,
+                    &mut GroupBy::default(),
+                );
+            });
+            let row_right =
+                SIDEBAR_WIDTH_DEFAULT - f32::from(SIDEBAR_PAD_X) - SIDEBAR_SCROLL_GUTTER;
+            for label in ["Windows feature", "Windows update"] {
+                let (pill, _) = painted_pill_for(&shapes, label)
+                    .unwrap_or_else(|| panic!("{theme_setting:?}: missing {label} pill"));
+                let mut only_rect = None;
+                let mut count_rect = None;
+                for clipped in &shapes {
+                    let egui::Shape::Text(text) = &clipped.shape else {
+                        continue;
+                    };
+                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                    if (rect.center().y - pill.center().y).abs() > 8.0 {
+                        continue;
+                    }
+                    if text.galley.text() == "Only" {
+                        only_rect = Some(rect);
+                    } else if !text.galley.text().is_empty()
+                        && text.galley.text().chars().all(|ch| ch.is_ascii_digit())
+                    {
+                        count_rect = Some(rect);
+                    }
+                }
+                let only_rect =
+                    only_rect.unwrap_or_else(|| panic!("{theme_setting:?}: {label} has no Only"));
+                let count_rect =
+                    count_rect.unwrap_or_else(|| panic!("{theme_setting:?}: {label} has no count"));
+                assert!(
+                    pill.right() <= count_rect.left() + 0.5
+                        && count_rect.right() <= only_rect.left() + 0.5
+                        && pill.left() >= 12.0
+                        && only_rect.right() <= row_right + 0.5,
+                    "{theme_setting:?}: {label} crowds its count/Only: pill {pill:?}, count {count_rect:?}, Only {only_rect:?}, row_right {row_right}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn windows_component_rows_clear_two_digit_counts_at_minimum_sidebar_width() {
+        use crate::test_support::{paint, THEMES};
+        use rbu_core::AppEntry;
+
+        for theme_setting in THEMES {
+            let mut model = AppListModel::default();
+            model.filters.show_windows_features = true;
+            model.filters.show_windows_updates = true;
+            let mut apps: Vec<AppEntry> = (0..22)
+                .map(|index| {
+                    AppEntry::new(
+                        format!("feature-{index}"),
+                        format!("Windows Feature {index}"),
+                        AppSource::WindowsFeature,
+                    )
+                })
+                .collect();
+            apps.extend((0..3).map(|index| {
+                AppEntry::new(
+                    format!("update-{index}"),
+                    format!("Windows Update {index}"),
+                    AppSource::WindowsUpdate,
+                )
+            }));
+            model.set_apps(apps);
+            model.recompute();
+
+            for width in [SIDEBAR_WIDTH_DEFAULT, SIDEBAR_WIDTH_MIN] {
+                let mut width_value = width;
+                let mut collapsed = false;
+                let mut focus = false;
+                let shapes = paint(960.0, 1400.0, theme_setting, |ui| {
+                    let _ = show_panel(
+                        ui,
+                        &mut model,
+                        Id::new(("sidebar-windows-min-width", theme_setting as u8)),
+                        &mut focus,
+                        &mut width_value,
+                        &mut collapsed,
+                        false,
+                        &mut GroupBy::default(),
+                    );
+                });
+                let row_right = width - f32::from(SIDEBAR_PAD_X) - SIDEBAR_SCROLL_GUTTER;
+                for (label, expected_count) in [("Windows feature", "22"), ("Windows update", "3")]
+                {
+                    let (pill, _) = painted_pill_for(&shapes, label)
+                        .unwrap_or_else(|| panic!("{theme_setting:?}: missing {label} pill"));
+                    let mut only_rect = None;
+                    let mut count_rect = None;
+                    for clipped in &shapes {
+                        let egui::Shape::Text(text) = &clipped.shape else {
+                            continue;
+                        };
+                        let rect = Rect::from_min_size(text.pos, text.galley.size());
+                        if (rect.center().y - pill.center().y).abs() > 8.0 {
+                            continue;
+                        }
+                        if text.galley.text() == "Only" {
+                            only_rect = Some(rect);
+                        } else if text.galley.text() == expected_count {
+                            count_rect = Some(rect);
+                        }
+                    }
+                    let only_rect = only_rect
+                        .unwrap_or_else(|| panic!("{theme_setting:?}: {label} has no Only"));
+                    let count_rect = count_rect.unwrap_or_else(|| {
+                        panic!("{theme_setting:?}: {label} has no count {expected_count}")
+                    });
+                    assert!(
+                        pill.right() <= count_rect.left() + 0.5
+                            && count_rect.right() <= only_rect.left() + 0.5
+                            && pill.left() >= 12.0
+                            && only_rect.right() <= row_right + 0.5,
+                        "{theme_setting:?} width {width}: {label} crowds its count/Only: \
+                         pill {pill:?}, count {count_rect:?}, Only {only_rect:?}, \
+                         row_right {row_right}"
+                    );
+                }
+            }
+        }
     }
 }

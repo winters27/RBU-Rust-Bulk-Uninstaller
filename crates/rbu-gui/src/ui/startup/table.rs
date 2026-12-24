@@ -4,6 +4,7 @@ use egui::{FontId, Response};
 
 use super::confirm::copy_item;
 use super::*;
+use crate::ui::column_resize::{self, ColumnSpec};
 
 /// `Some(reason)` when an entry's Enabled state and row actions are blocked.
 /// Machine-wide rows need administrator rights for both the status toggle and
@@ -101,7 +102,6 @@ fn visible_columns(table_width: f32) -> Columns {
 #[derive(Clone, Copy, Debug)]
 struct ColumnWidths {
     name: f32,
-    command: f32,
     app: f32,
     source: f32,
     scope: f32,
@@ -131,29 +131,33 @@ fn column_widths(available: f32, columns: Columns) -> ColumnWidths {
     } else {
         0.0
     };
-    let mut visible = 4;
-    let mut fixed = SELECT_WIDTH + ICON_WIDTH + name;
-    for (shown, width) in [
-        (columns.app, app),
-        (columns.source, source),
-        (columns.scope, scope),
-        (columns.status, status),
-    ] {
-        if shown {
-            visible += 1;
-            fixed += width;
-        }
-    }
-    let gaps = COLUMN_GAP * (visible - 1) as f32;
-    let command = (available - fixed - gaps).max(COMMAND_MIN);
     ColumnWidths {
         name,
-        command,
         app,
         source,
         scope,
         status,
     }
+}
+
+fn drop_lowest_priority(columns: &mut Columns) -> bool {
+    if columns.app {
+        columns.app = false;
+        return true;
+    }
+    if columns.scope {
+        columns.scope = false;
+        return true;
+    }
+    if columns.source {
+        columns.source = false;
+        return true;
+    }
+    if columns.status {
+        columns.status = false;
+        return true;
+    }
+    false
 }
 
 pub(super) fn table(
@@ -175,7 +179,6 @@ pub(super) fn table(
         scroll_to,
         warnings,
     } = view;
-    let owners = model.install_owners();
     let tokens = *theme::tokens(ui);
     let mut outcome = RowOutcome::default();
     let mut header_bottom = None;
@@ -208,8 +211,54 @@ pub(super) fn table(
         let table_rect = ui.max_rect();
         let available = ui.available_width();
         let layout_width = (available - ui.spacing().scroll.allocated_width()).max(0.0);
-        let columns = visible_columns(layout_width);
+        let mut columns = visible_columns(layout_width);
         let widths = column_widths(layout_width, columns);
+        let specs_for = |columns: Columns| {
+            let mut specs = vec![
+                ColumnSpec::fixed("select", SELECT_WIDTH),
+                ColumnSpec::fixed("icon", ICON_WIDTH),
+                ColumnSpec::resizable("name", NAME_MIN, widths.name, NAME_MAX),
+                ColumnSpec::flexible("command", COMMAND_MIN),
+            ];
+            if columns.app {
+                specs.push(ColumnSpec::resizable("app", APP_MIN, widths.app, APP_MAX));
+            }
+            if columns.source {
+                specs.push(ColumnSpec::resizable(
+                    "source",
+                    SOURCE_MIN,
+                    widths.source,
+                    SOURCE_MAX,
+                ));
+            }
+            if columns.scope {
+                specs.push(ColumnSpec::resizable(
+                    "scope",
+                    SCOPE_MIN,
+                    widths.scope,
+                    SCOPE_MAX,
+                ));
+            }
+            if columns.status {
+                specs.push(ColumnSpec::resizable(
+                    "status",
+                    STATUS_MIN,
+                    widths.status,
+                    STATUS_MAX,
+                ));
+            }
+            specs
+        };
+        let (specs, resolved) = loop {
+            let specs = specs_for(columns);
+            let resolved = column_resize::layout(ui, "startup", &specs, layout_width, COLUMN_GAP);
+            let total: f32 =
+                resolved.iter().sum::<f32>() + COLUMN_GAP * resolved.len().saturating_sub(1) as f32;
+            if total <= layout_width + 0.5 || !drop_lowest_priority(&mut columns) {
+                break (specs, resolved);
+            }
+        };
+        let mut resolved_index = 4;
         // Header band sits inside the card stroke; only its top corners round.
         ui.painter().rect_filled(
             Rect::from_min_size(table_rect.min, Vec2::new(table_rect.width(), HEADER_HEIGHT)),
@@ -231,21 +280,24 @@ pub(super) fn table(
             .auto_shrink([false, false])
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::exact(SELECT_WIDTH))
-            .column(Column::exact(ICON_WIDTH))
-            .column(Column::exact(widths.name).clip(true))
-            .column(Column::exact(widths.command).clip(true));
+            .column(Column::exact(resolved[0]))
+            .column(Column::exact(resolved[1]))
+            .column(Column::exact(resolved[2]).clip(true))
+            .column(Column::exact(resolved[3]).clip(true));
         if columns.app {
-            builder = builder.column(Column::exact(widths.app).clip(true));
+            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
+            resolved_index += 1;
         }
         if columns.source {
-            builder = builder.column(Column::exact(widths.source).clip(true));
+            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
+            resolved_index += 1;
         }
         if columns.scope {
-            builder = builder.column(Column::exact(widths.scope).clip(true));
+            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
+            resolved_index += 1;
         }
         if columns.status {
-            builder = builder.column(Column::exact(widths.status).clip(true));
+            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
         }
         // `None` keeps a keyboard step from re-centering the view; only an
         // off-screen row scrolls.
@@ -315,12 +367,7 @@ pub(super) fn table(
                     let entry = &entries[indices[row.index()]];
                     let id = entry.id.as_str();
                     let dim = !entry.enabled;
-                    let owner =
-                        crate::state::startup::owner_app_id(owners, entry).and_then(|app_id| {
-                            model
-                                .app(app_id)
-                                .map(|app| (app_id, app.display_name.as_str()))
-                        });
+                    let owner = model.startup_links().owner_for_entry(id);
                     let owner_app = owner.and_then(|(app_id, _)| model.app(app_id));
                     // The focused row renders with the same selection fill the
                     // Applications table uses, so Up/Down has a visible target.
@@ -573,6 +620,7 @@ pub(super) fn table(
                 tokens.border,
             );
         }
+        column_resize::dividers(ui, "startup", table_rect, &specs, &resolved, COLUMN_GAP);
     });
 
     outcome
@@ -1291,6 +1339,10 @@ mod tests {
                 model.install_owners().owner_of_command(command),
                 Some(("app:owner", "OwnerApp"))
             );
+            model.set_startup_links(crate::state::startup::StartupLinkIndex::build(
+                std::slice::from_ref(&disabled),
+                model.install_owners(),
+            ));
             let mut harness = Harness::new(vec![disabled.clone()]);
             harness.model = model;
             let mut applied_theme = None;

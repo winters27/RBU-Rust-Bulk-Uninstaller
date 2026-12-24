@@ -9,15 +9,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::command::{parse_command, quiet_override_tokens, CommandSpec};
-use crate::hooks::{run_hook_with_cancel, validate_hook, HookConfig, HookPhase};
+use crate::hooks::{run_hook_cancellable, validate_hook, HookConfig, HookPhase};
 use crate::model::{AppEntry, AppSource, InstallerType};
 use crate::ports::{FileSystem, RegistryReader, RestorePointService};
+use crate::quirks::{self, ExitDisposition};
 use crate::runner::events::{
     QueueControl, QueueEvent, QueueEvents, QueueItemStatus, QueueResult, QueueSummary,
 };
 use crate::runner::process::{
-    AppxRemover, LockingProcess, ProcessControl, ProcessLauncher, ProcessOutcome, RunnerError,
-    Sleeper,
+    AppxRemover, CancelSignal, CancellationToken, LockingProcess, ProcessControl, ProcessLauncher,
+    ProcessOutcome, RunnerError, Sleeper,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -47,6 +48,7 @@ const SILENT_FLAGS: &[&str] = &[
     "hideui",
     "h",
     "sall",
+    "force-uninstall",
 ];
 
 fn is_silent_argument(argument: &str) -> bool {
@@ -84,7 +86,7 @@ pub fn plan_queue_orders(
     }
 
     fn is_loud(app: &AppEntry, options: &UninstallOptions, fs: &dyn FileSystem) -> bool {
-        if app.installer_type == InstallerType::Msi
+        if quirks::infer_installer_type(app) == InstallerType::Msi
             || app
                 .uninstaller_command()
                 .is_some_and(crate::util::is_launcher_protocol)
@@ -226,7 +228,7 @@ impl UninstallQueue {
         let shared = Arc::new(Shared {
             events: Mutex::new(event_tx),
             controls: Mutex::new(control_rx),
-            abort: AtomicBool::new(false),
+            cancellation: CancellationToken::new(),
             skip_current: AtomicBool::new(false),
             skipped: Mutex::new(HashSet::new()),
             consents: Mutex::new(HashSet::new()),
@@ -239,6 +241,7 @@ impl UninstallQueue {
             hook_ran: Mutex::new(HashSet::new()),
             terminate_requests: Mutex::new(HashSet::new()),
             active_processes: Mutex::new(HashSet::new()),
+            active_tokens: Mutex::new(HashMap::new()),
             results: Mutex::new((0..apps.len()).map(|_| None).collect()),
             options: options.clone(),
             deps,
@@ -323,7 +326,7 @@ fn run_parallel(shared: &Arc<Shared>, apps: &[AppEntry], order: &[usize]) {
     let mut others = VecDeque::new();
     for &index in order {
         let app = &apps[index];
-        if app.installer_type == InstallerType::Msi {
+        if quirks::infer_installer_type(app) == InstallerType::Msi {
             msi.push_back(index);
         } else {
             others.push_back(index);
@@ -460,16 +463,18 @@ fn drain_pending_retries(shared: &Arc<Shared>, apps: &[AppEntry]) {
 
 fn run_one(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
     shared.mark_running(&app.id);
-    run_one_inner(shared, index, app);
+    let token = shared.register_token(&app.id);
+    run_one_inner(shared, index, app, &token);
     if shared.take_hook_ran(&app.id) {
-        run_post_hook(shared, app);
+        run_post_hook(shared, app, &token);
     }
+    shared.unregister_token(&app.id);
     // Keep the app marked running through its post-hook so a manual Retry
     // cannot overlap the hook for the same app.
     shared.unmark_running(&app.id);
 }
 
-fn run_pre_hook(shared: &Shared, app: &AppEntry) -> Result<(), String> {
+fn run_pre_hook(shared: &Shared, app: &AppEntry, token: &CancellationToken) -> Result<(), String> {
     if shared.options.dry_run {
         return Ok(());
     }
@@ -479,16 +484,14 @@ fn run_pre_hook(shared: &Shared, app: &AppEntry) -> Result<(), String> {
     let spec = validate_hook(Some(raw), shared.deps.fs.as_ref())
         .map_err(|error| format!("pre-uninstall hook invalid: {error}"))?
         .ok_or_else(|| "pre-uninstall hook is empty".to_string())?;
-    match run_hook_with_cancel(
+    match run_hook_cancellable(
         shared.deps.launcher.as_ref(),
         &spec,
         app,
         HookPhase::Pre,
         shared.options.timeout,
-        || {
-            shared.poll_controls();
-            shared.aborted()
-        },
+        token,
+        &|| shared.poll_controls(),
     ) {
         Ok(outcome) if outcome.succeeded() => Ok(()),
         Ok(outcome) => Err(format!(
@@ -499,7 +502,7 @@ fn run_pre_hook(shared: &Shared, app: &AppEntry) -> Result<(), String> {
     }
 }
 
-fn run_post_hook(shared: &Shared, app: &AppEntry) {
+fn run_post_hook(shared: &Shared, app: &AppEntry, token: &CancellationToken) {
     if shared.options.dry_run {
         return;
     }
@@ -511,16 +514,14 @@ fn run_post_hook(shared: &Shared, app: &AppEntry) {
     };
     let result = validate_hook(Some(raw), shared.deps.fs.as_ref()).and_then(|spec| {
         let spec = spec.ok_or_else(|| "post-uninstall hook is empty".to_string())?;
-        run_hook_with_cancel(
+        run_hook_cancellable(
             shared.deps.launcher.as_ref(),
             &spec,
             app,
             HookPhase::Post,
             shared.options.timeout,
-            || {
-                shared.poll_controls();
-                shared.aborted()
-            },
+            token,
+            &|| shared.poll_controls(),
         )
         .map_err(|error| format!("post-uninstall hook failed: {error}"))
     });
@@ -552,7 +553,7 @@ fn pre_hook_failure_result(shared: &Shared, app: &AppEntry, message: String) -> 
     }
 }
 
-fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
+fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &CancellationToken) {
     shared.poll_controls();
 
     if shared.aborted() {
@@ -561,6 +562,7 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
     // A TerminateHung sent just as a previous attempt exited must never kill
     // the next manual retry of this app.
     shared.clear_terminate_request(&app.id);
+    token.clear_terminate();
     // Consume the one-shot flag even when the app is already skipped by id.
     let skip_current = shared.take_skip_current();
     if skip_current || shared.is_skipped(&app.id) {
@@ -594,13 +596,13 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
     }
 
     if app.source == AppSource::AppX || app.installer_type == InstallerType::AppX {
-        if let Err(message) = run_pre_hook(shared, app) {
+        if let Err(message) = run_pre_hook(shared, app, token) {
             let result = pre_hook_failure_result(shared, app, message);
             finish_result(shared, index, result);
             return;
         }
         shared.mark_hook_ran(&app.id);
-        run_appx(shared, index, app);
+        run_appx(shared, index, app, token);
         return;
     }
 
@@ -612,7 +614,7 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
             return;
         }
     };
-    let chromium_uninstaller = is_chromium_uninstaller(&command);
+    let quirk = quirks::resolve_quirk(app);
     // Only a path we can address at exit time counts as removal evidence. A
     // bare executable name resolved via PATH stays unknown rather than becoming
     // a false positive when the name is absent from RBU's working directory.
@@ -631,7 +633,7 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
         return;
     }
 
-    if let Err(message) = run_pre_hook(shared, app) {
+    if let Err(message) = run_pre_hook(shared, app, token) {
         let result = pre_hook_failure_result(shared, app, message);
         finish_result(shared, index, result);
         return;
@@ -677,14 +679,40 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
         });
 
         shared.mark_hook_ran(&app.id);
-        match run_process(shared, &app.id, &command) {
+        match run_process(shared, &app.id, &command, token) {
             Ok(RunOutcome::Exited(code)) => {
                 last_code = Some(code);
-                match classify_exit(code, chromium_uninstaller) {
-                    ExitKind::Success | ExitKind::Reboot | ExitKind::Cancelled => {
-                        let status = match classify_exit(code, chromium_uninstaller) {
-                            ExitKind::Success => QueueItemStatus::Succeeded,
-                            ExitKind::Reboot => QueueItemStatus::RebootRequired,
+                let disposition = quirks::classify_exit(quirk, code);
+                let failure = match disposition {
+                    ExitDisposition::Success
+                    | ExitDisposition::Reboot
+                    | ExitDisposition::Cancelled => {
+                        if disposition == ExitDisposition::Success {
+                            if let Some(grace) = quirk
+                                .map(|rule| rule.process_behavior.async_detach_grace)
+                                .filter(|grace| !grace.is_zero())
+                            {
+                                let _ = wait_for_removal(
+                                    shared,
+                                    app,
+                                    grace,
+                                    known_uninstaller.as_deref(),
+                                );
+                                if shared.aborted() {
+                                    let result = result_for(
+                                        app,
+                                        QueueItemStatus::Cancelled,
+                                        attempt,
+                                        Some("queue aborted".into()),
+                                    );
+                                    finish_result(shared, index, result);
+                                    return;
+                                }
+                            }
+                        }
+                        let status = match disposition {
+                            ExitDisposition::Success => QueueItemStatus::Succeeded,
+                            ExitDisposition::Reboot => QueueItemStatus::RebootRequired,
                             _ => QueueItemStatus::Cancelled,
                         };
                         let message = match status {
@@ -698,124 +726,122 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
                         finish_result(shared, index, result);
                         return;
                     }
-                    ExitKind::Retryable
-                        if removal_verified(
-                            app,
-                            shared.deps.registry.as_ref(),
-                            shared.deps.fs.as_ref(),
-                            known_uninstaller.as_deref(),
-                        ) =>
-                    {
-                        let result = result_for(
-                            app,
-                            QueueItemStatus::Succeeded,
-                            attempt,
-                            Some(format!(
-                                "Uninstaller exited with code {code}, but the app was removed"
-                            )),
-                        )
-                        .with_exit(code);
-                        finish_result(shared, index, result);
-                        return;
-                    }
-                    ExitKind::Retryable
-                        if code == 1603
-                            && app.installer_type == InstallerType::Msi
-                            && !interactive
-                            && !shared.deps.elevated =>
-                    {
-                        let result = result_for(
-                            app,
-                            QueueItemStatus::Failed,
-                            attempt,
-                            Some(
-                                "Exit 1603: Windows Installer cannot elevate in /qn quiet mode; restart RBU as admin or disable Quiet mode"
-                                    .into(),
-                            ),
-                        )
-                            .with_exit(code);
-                        finish_result(shared, index, result);
-                        return;
-                    }
-                    ExitKind::Retryable
-                        if code == 1618 && app.installer_type == InstallerType::Msi =>
-                    {
-                        let retry_allowed = attempt < max_attempts;
-                        if !retry_allowed {
+                    ExitDisposition::VerifyAbsent => {
+                        let grace = quirk
+                            .map(|rule| rule.process_behavior.async_detach_grace)
+                            .unwrap_or(Duration::ZERO);
+                        let verified =
+                            wait_for_removal(shared, app, grace, known_uninstaller.as_deref());
+                        if shared.aborted() {
                             let result = result_for(
                                 app,
-                                QueueItemStatus::Failed,
+                                QueueItemStatus::Cancelled,
                                 attempt,
-                                Some("Windows Installer remained busy".into()),
+                                Some("queue aborted".into()),
+                            );
+                            finish_result(shared, index, result);
+                            return;
+                        }
+                        if verified {
+                            let result = result_for(
+                                app,
+                                QueueItemStatus::Succeeded,
+                                attempt,
+                                Some(format!(
+                                    "Uninstaller exited with code {code}, but the app was removed"
+                                )),
                             )
                             .with_exit(code);
                             finish_result(shared, index, result);
                             return;
                         }
-                        match wait_before_retry(shared, app, attempt, Some(code), "installer busy")
-                        {
-                            RetryWaitOutcome::Elapsed => {}
-                            RetryWaitOutcome::Skipped => {
-                                let result = result_for(
-                                    app,
-                                    QueueItemStatus::Skipped,
-                                    attempt,
-                                    Some("skipped".into()),
-                                );
-                                finish_result(shared, index, result);
-                                return;
-                            }
-                            RetryWaitOutcome::Aborted => {
-                                let result = result_for(
-                                    app,
-                                    QueueItemStatus::Cancelled,
-                                    attempt,
-                                    Some("queue aborted".into()),
-                                );
-                                finish_result(shared, index, result);
-                                return;
-                            }
-                        }
+                        quirks::failure_message(quirk, code)
                     }
-                    ExitKind::Retryable => {
-                        let message = failure_message(code, chromium_uninstaller);
-                        let retry_allowed = attempt < max_attempts;
-                        if !retry_allowed {
-                            let result =
-                                result_for(app, QueueItemStatus::Failed, attempt, Some(message))
-                                    .with_exit(code);
+                    ExitDisposition::Retryable => quirks::failure_message(quirk, code),
+                };
+
+                let msi = quirks::infer_installer_type(app) == InstallerType::Msi;
+                if code == 1603 && msi && !interactive && !shared.deps.elevated {
+                    let result = result_for(
+                        app,
+                        QueueItemStatus::Failed,
+                        attempt,
+                        Some(
+                            "Exit 1603: Windows Installer cannot elevate in /qn quiet mode; restart RBU as admin or disable Quiet mode"
+                                .into(),
+                        ),
+                    )
+                    .with_exit(code);
+                    finish_result(shared, index, result);
+                    return;
+                }
+                if code == 1618 && msi {
+                    let retry_allowed = attempt < max_attempts;
+                    if !retry_allowed {
+                        let result = result_for(
+                            app,
+                            QueueItemStatus::Failed,
+                            attempt,
+                            Some("Windows Installer remained busy".into()),
+                        )
+                        .with_exit(code);
+                        finish_result(shared, index, result);
+                        return;
+                    }
+                    match wait_before_retry(shared, app, attempt, Some(code), "installer busy") {
+                        RetryWaitOutcome::Elapsed => continue,
+                        RetryWaitOutcome::Skipped => {
+                            let result = result_for(
+                                app,
+                                QueueItemStatus::Skipped,
+                                attempt,
+                                Some("skipped".into()),
+                            );
                             finish_result(shared, index, result);
                             return;
                         }
-                        match wait_before_retry(
-                            shared,
-                            app,
-                            attempt,
-                            Some(code),
-                            "uninstall failed",
-                        ) {
-                            RetryWaitOutcome::Elapsed => {}
-                            RetryWaitOutcome::Skipped => {
-                                let result = result_for(
-                                    app,
-                                    QueueItemStatus::Skipped,
-                                    attempt,
-                                    Some("skipped".into()),
-                                );
-                                finish_result(shared, index, result);
-                                return;
-                            }
-                            RetryWaitOutcome::Aborted => {
-                                let result = result_for(
-                                    app,
-                                    QueueItemStatus::Cancelled,
-                                    attempt,
-                                    Some("queue aborted".into()),
-                                );
-                                finish_result(shared, index, result);
-                                return;
-                            }
+                        RetryWaitOutcome::Aborted => {
+                            let result = result_for(
+                                app,
+                                QueueItemStatus::Cancelled,
+                                attempt,
+                                Some("queue aborted".into()),
+                            );
+                            finish_result(shared, index, result);
+                            return;
                         }
+                    }
+                }
+
+                let message = failure;
+                let retry_allowed = attempt < max_attempts;
+                if !retry_allowed {
+                    let result = result_for(app, QueueItemStatus::Failed, attempt, Some(message))
+                        .with_exit(code);
+                    finish_result(shared, index, result);
+                    return;
+                }
+                match wait_before_retry(shared, app, attempt, Some(code), "uninstall failed") {
+                    RetryWaitOutcome::Elapsed => continue,
+                    RetryWaitOutcome::Skipped => {
+                        let result = result_for(
+                            app,
+                            QueueItemStatus::Skipped,
+                            attempt,
+                            Some("skipped".into()),
+                        );
+                        finish_result(shared, index, result);
+                        return;
+                    }
+                    RetryWaitOutcome::Aborted => {
+                        let result = result_for(
+                            app,
+                            QueueItemStatus::Cancelled,
+                            attempt,
+                            Some("queue aborted".into()),
+                        );
+                        finish_result(shared, index, result);
+                        return;
                     }
                 }
             }
@@ -906,7 +932,7 @@ fn run_one_inner(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
     }
 }
 
-fn run_appx(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
+fn run_appx(shared: &Arc<Shared>, index: usize, app: &AppEntry, token: &CancellationToken) {
     let Some(full_name) = app.id.strip_prefix("appx:") else {
         let result = result_for(
             app,
@@ -917,15 +943,77 @@ fn run_appx(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
         finish_result(shared, index, result);
         return;
     };
+    shared.poll_controls();
+    match token.signal() {
+        CancelSignal::Aborted => {
+            let result = result_for(
+                app,
+                QueueItemStatus::Cancelled,
+                0,
+                Some("queue aborted".into()),
+            );
+            finish_result(shared, index, result);
+            return;
+        }
+        CancelSignal::Terminated => {
+            let result = result_for(
+                app,
+                QueueItemStatus::Failed,
+                0,
+                Some("Terminated by user".into()),
+            );
+            finish_result(shared, index, result);
+            return;
+        }
+        CancelSignal::None => {}
+    }
+    if shared.take_skip_current() || shared.is_skipped(&app.id) {
+        let result = result_for(app, QueueItemStatus::Skipped, 0, Some("skipped".into()));
+        finish_result(shared, index, result);
+        return;
+    }
     shared.emit(QueueEvent::AppStarted {
         app_id: app.id.clone(),
         display_name: app.display_name.clone(),
         attempt: 1,
         command: format!("RemovePackageAsync({full_name})"),
     });
-    match shared.deps.appx_remover.remove(full_name) {
+    let remove = shared.deps.appx_remover.remove_with_cancel(
+        full_name,
+        shared.options.timeout,
+        token,
+        &|| shared.poll_controls(),
+    );
+    match remove {
         Ok(()) => {
             let result = result_for(app, QueueItemStatus::Succeeded, 1, None);
+            finish_result(shared, index, result);
+        }
+        Err(RunnerError::Aborted) => {
+            let result = result_for(
+                app,
+                QueueItemStatus::Cancelled,
+                1,
+                Some("queue aborted".into()),
+            );
+            finish_result(shared, index, result);
+        }
+        Err(RunnerError::Terminated) => {
+            let result = result_for(
+                app,
+                QueueItemStatus::Failed,
+                1,
+                Some("Terminated by user".into()),
+            );
+            finish_result(shared, index, result);
+        }
+        Err(RunnerError::TimedOut) => {
+            let result = result_for(
+                app,
+                QueueItemStatus::TimedOut,
+                1,
+                Some("AppX removal timed out".into()),
+            );
             finish_result(shared, index, result);
         }
         Err(error) => {
@@ -941,22 +1029,25 @@ fn run_appx(shared: &Arc<Shared>, index: usize, app: &AppEntry) {
 }
 
 fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), String> {
+    let override_tokens = if shared.options.quiet {
+        shared
+            .options
+            .quiet_overrides
+            .get(&app.id)
+            .and_then(|extra| quiet_override_tokens(extra).ok())
+            .filter(|tokens| !tokens.is_empty())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let (raw, interactive) = if shared.options.quiet {
-        if let Some(quiet) = app
+        let raw = quirks::quiet_command_base(app, shared.deps.fs.as_ref(), &override_tokens)
+            .ok_or_else(|| "no uninstall command".to_string())?;
+        let interactive = app
             .quiet_uninstall_string
             .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
-            (quiet, false)
-        } else if let Some(normal) = app
-            .uninstall_string
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
-            (normal, true)
-        } else {
-            return Err("no uninstall command".into());
-        }
+            .is_none_or(|value| value.trim().is_empty());
+        (raw, interactive)
     } else if let Some(normal) = app
         .uninstall_string
         .as_deref()
@@ -993,18 +1084,9 @@ fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), S
     // straight into argv, never through a shell, and they turn the interactive
     // fallback into a silent invocation.
     let mut overridden = false;
-    if shared.options.quiet {
-        if let Some(tokens) = shared
-            .options
-            .quiet_overrides
-            .get(&app.id)
-            .and_then(|extra| quiet_override_tokens(extra).ok())
-        {
-            if !tokens.is_empty() {
-                spec.push_arguments(tokens);
-                overridden = true;
-            }
-        }
+    if shared.options.quiet && !override_tokens.is_empty() {
+        spec.push_arguments(override_tokens);
+        overridden = true;
     }
     Ok((spec, interactive && !overridden))
 }
@@ -1024,6 +1106,7 @@ fn run_process(
     shared: &Shared,
     app_id: &str,
     command: &CommandSpec,
+    token: &CancellationToken,
 ) -> Result<RunOutcome, RunnerError> {
     let mut process = shared.deps.launcher.launch(command)?;
     shared.set_active_process(app_id);
@@ -1031,21 +1114,23 @@ fn run_process(
 
     loop {
         shared.poll_controls();
-        if shared.aborted() {
-            let _ = process.terminate();
-            shared.clear_active_process(app_id);
-            return Ok(RunOutcome::Aborted);
+        match token.signal() {
+            CancelSignal::Aborted => {
+                let _ = process.terminate();
+                shared.clear_active_process(app_id);
+                return Ok(RunOutcome::Aborted);
+            }
+            CancelSignal::Terminated => {
+                let _ = process.terminate();
+                shared.clear_active_process(app_id);
+                return Ok(RunOutcome::Terminated);
+            }
+            CancelSignal::None => {}
         }
         if shared.take_skip_current() {
             let _ = process.terminate();
             shared.clear_active_process(app_id);
             return Ok(RunOutcome::Skipped);
-        }
-
-        if shared.take_terminate_request(app_id) {
-            let _ = process.terminate();
-            shared.clear_active_process(app_id);
-            return Ok(RunOutcome::Terminated);
         }
 
         let elapsed = started.elapsed();
@@ -1135,46 +1220,64 @@ fn wait_before_retry(
     RetryWaitOutcome::Elapsed
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExitKind {
-    Success,
-    Reboot,
-    Cancelled,
-    Retryable,
-}
+const REMOVAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-fn is_chromium_uninstaller(command: &CommandSpec) -> bool {
-    command
-        .program
-        .file_name()
+fn is_system_uninstaller(path: &Path) -> bool {
+    path.file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("setup.exe"))
-        && command
-            .arguments
-            .iter()
-            .any(|argument| argument.as_str().eq_ignore_ascii_case("--uninstall"))
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("msiexec.exe") || name.eq_ignore_ascii_case("msiexec")
+        })
 }
 
-fn classify_exit(code: i32, chromium: bool) -> ExitKind {
-    match code {
-        0 => ExitKind::Success,
-        3010 | 1641 => ExitKind::Reboot,
-        1602 | 1223 => ExitKind::Cancelled,
-        19 if chromium => ExitKind::Success,
-        29 if chromium => ExitKind::Reboot,
-        21 if chromium => ExitKind::Cancelled,
-        _ => ExitKind::Retryable,
-    }
+fn has_removal_signal(app: &AppEntry, uninstaller: Option<&Path>) -> bool {
+    app.registry_key.is_some()
+        || uninstaller
+            .is_some_and(|path| !path.as_os_str().is_empty() && !is_system_uninstaller(path))
 }
 
-fn failure_message(code: i32, chromium: bool) -> String {
-    if chromium && code == 20 {
-        "Chromium uninstaller failed: UNINSTALL_FAILED (20); the app is still installed".into()
-    } else if chromium {
-        format!("Chromium uninstaller exited with code {code}; the app is still installed")
-    } else {
-        format!("uninstaller exited with code {code}")
+/// Poll for verified removal during a quirk's async-detach grace window.
+///
+/// A zero grace is one immediate check. The sleeper is injected so grace loops
+/// stay deterministic and instant in tests.
+fn wait_for_removal(
+    shared: &Shared,
+    app: &AppEntry,
+    grace: Duration,
+    uninstaller: Option<&Path>,
+) -> bool {
+    let verified = || {
+        removal_verified(
+            app,
+            shared.deps.registry.as_ref(),
+            shared.deps.fs.as_ref(),
+            uninstaller,
+        )
+    };
+    if verified() {
+        return true;
     }
+    if grace.is_zero() || !has_removal_signal(app, uninstaller) {
+        return false;
+    }
+    let step = REMOVAL_POLL_INTERVAL.min(grace);
+    let mut remaining = grace;
+    while remaining > Duration::ZERO {
+        if shared.aborted() {
+            return false;
+        }
+        let chunk = step.min(remaining);
+        shared.deps.sleeper.sleep(chunk);
+        remaining = remaining.saturating_sub(chunk);
+        shared.poll_controls();
+        if shared.aborted() {
+            return false;
+        }
+        if verified() {
+            return true;
+        }
+    }
+    false
 }
 
 /// A non-zero exit still counts as removed only when at least one reliable
@@ -1193,7 +1296,9 @@ fn removal_verified(
             Ok(true) | Err(_) => return false,
         }
     }
-    if let Some(path) = uninstaller.filter(|path| !path.as_os_str().is_empty()) {
+    if let Some(path) =
+        uninstaller.filter(|path| !path.as_os_str().is_empty() && !is_system_uninstaller(path))
+    {
         checked = true;
         if fs.exists(path) {
             return false;
@@ -1268,7 +1373,7 @@ impl WithExit for QueueResult {
 struct Shared {
     events: Mutex<Sender<QueueEvent>>,
     controls: Mutex<Receiver<QueueControl>>,
-    abort: AtomicBool,
+    cancellation: CancellationToken,
     skip_current: AtomicBool,
     skipped: Mutex<HashSet<String>>,
     consents: Mutex<HashSet<String>>,
@@ -1281,6 +1386,7 @@ struct Shared {
     hook_ran: Mutex<HashSet<String>>,
     terminate_requests: Mutex<HashSet<String>>,
     active_processes: Mutex<HashSet<String>>,
+    active_tokens: Mutex<HashMap<String, CancellationToken>>,
     results: Mutex<Vec<Option<QueueResult>>>,
     options: UninstallOptions,
     deps: RunnerDeps,
@@ -1293,7 +1399,7 @@ impl Shared {
     }
 
     fn aborted(&self) -> bool {
-        self.abort.load(Ordering::SeqCst)
+        self.cancellation.is_aborted()
     }
 
     fn take_skip_current(&self) -> bool {
@@ -1309,7 +1415,7 @@ impl Shared {
         loop {
             match controls.try_recv() {
                 Ok(QueueControl::Abort) => {
-                    self.abort.store(true, Ordering::SeqCst);
+                    self.cancellation.abort();
                 }
                 Ok(QueueControl::SkipCurrent) => {
                     self.skip_current.store(true, Ordering::SeqCst);
@@ -1324,7 +1430,12 @@ impl Shared {
                     lock(&self.retry_requests).push(app_id);
                 }
                 Ok(QueueControl::TerminateHung { app_id }) => {
-                    lock(&self.terminate_requests).insert(app_id);
+                    let active = lock(&self.active_tokens);
+                    if let Some(token) = active.get(&app_id) {
+                        token.request_terminate();
+                    } else {
+                        lock(&self.terminate_requests).insert(app_id);
+                    }
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
@@ -1433,11 +1544,18 @@ impl Shared {
         lock(&self.hook_ran).remove(app_id)
     }
 
-    fn take_terminate_request(&self, app_id: &str) -> bool {
-        lock(&self.terminate_requests).remove(app_id)
+    fn clear_terminate_request(&self, app_id: &str) {
+        lock(&self.terminate_requests).remove(app_id);
     }
 
-    fn clear_terminate_request(&self, app_id: &str) {
+    fn register_token(&self, app_id: &str) -> CancellationToken {
+        let token = self.cancellation.fork();
+        lock(&self.active_tokens).insert(app_id.to_owned(), token.clone());
+        token
+    }
+
+    fn unregister_token(&self, app_id: &str) {
+        lock(&self.active_tokens).remove(app_id);
         lock(&self.terminate_requests).remove(app_id);
     }
 
@@ -1448,6 +1566,9 @@ impl Shared {
     fn clear_active_process(&self, app_id: &str) {
         lock(&self.active_processes).remove(app_id);
         lock(&self.terminate_requests).remove(app_id);
+        if let Some(token) = lock(&self.active_tokens).get(app_id) {
+            token.clear_terminate();
+        }
     }
 
     /// Take the locks the uninstall needs. On failure the reason is returned

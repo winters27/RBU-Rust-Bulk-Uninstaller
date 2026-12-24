@@ -24,6 +24,10 @@ pub struct DiscoveryOptions {
     pub verify_signatures: bool,
     /// Run the orphan scanner after provider discovery. Defaults to `true`.
     pub scan_orphans: bool,
+    /// Query Windows Optional Features through WMI (opt-in; slow).
+    pub include_windows_features: bool,
+    /// Enumerate removable Windows Updates through CBS/registry (opt-in).
+    pub include_windows_updates: bool,
 }
 
 impl Default for DiscoveryOptions {
@@ -31,6 +35,8 @@ impl Default for DiscoveryOptions {
         Self {
             verify_signatures: true,
             scan_orphans: true,
+            include_windows_features: false,
+            include_windows_updates: false,
         }
     }
 }
@@ -87,7 +93,7 @@ impl DiscoveryEngine {
         paths: &SystemPaths,
         options: DiscoveryOptions,
     ) -> Self {
-        let providers: Vec<Box<dyn AppProvider>> = vec![
+        let mut providers: Vec<Box<dyn AppProvider>> = vec![
             Box::new(RegistryAppProvider::new(sources.registry.clone())),
             Box::new(MsiAppProvider::new(sources.msi_products)),
             Box::new(AppxAppProvider::new(sources.appx_packages)),
@@ -114,15 +120,19 @@ impl DiscoveryEngine {
             Box::new(GogAppProvider::new(sources.registry.clone())),
             Box::new(EaAppProvider::new(sources.registry.clone())),
             Box::new(UbisoftAppProvider::new(sources.registry.clone())),
-            Box::new(WindowsFeatureProvider::new(
+        ];
+        if options.include_windows_features {
+            providers.push(Box::new(WindowsFeatureProvider::new(
                 sources.optional_features,
                 paths.windows_dir.clone(),
-            )),
-            Box::new(WindowsUpdateProvider::new(
+            )));
+        }
+        if options.include_windows_updates {
+            providers.push(Box::new(WindowsUpdateProvider::new(
                 sources.windows_updates,
                 paths.windows_dir.clone(),
-            )),
-        ];
+            )));
+        }
 
         let orphan = OrphanScanner::new(sources.fs.clone(), paths).with_services(sources.registry);
         let signatures = SignatureVerification::new(sources.fs.clone(), sources.signature_verifier);
@@ -133,6 +143,19 @@ impl DiscoveryEngine {
     pub fn with_heuristics(mut self, heuristics: InstallerHeuristics) -> Self {
         self.heuristics = Some(heuristics);
         self
+    }
+
+    /// Names of the providers this engine will run, for diagnostics and tests.
+    pub fn provider_names(&self) -> Vec<&'static str> {
+        self.providers
+            .iter()
+            .map(|provider| provider.name())
+            .collect()
+    }
+
+    /// Options this engine was built with.
+    pub fn options(&self) -> DiscoveryOptions {
+        self.options
     }
 
     pub fn discover(&self) -> DiscoveryReport {
@@ -196,12 +219,13 @@ impl DiscoveryEngine {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::error::ProviderError;
     use crate::model::CertificateStatus;
-    use crate::ports::{AppxPackageInfo, MsiProduct};
+    use crate::ports::{AppxPackageInfo, MsiProduct, OptionalFeatureInfo, WindowsUpdateInfo};
     use crate::test_support::{InMemoryFileSystem, MockRegistry};
 
     struct StubMsiProducts;
@@ -220,19 +244,31 @@ mod tests {
         }
     }
 
-    struct StubOptionalFeatures;
+    struct StubOptionalFeatures(Arc<AtomicUsize>);
 
     impl OptionalFeatureSource for StubOptionalFeatures {
-        fn features(&self) -> Result<Vec<crate::ports::OptionalFeatureInfo>, ProviderError> {
-            Ok(Vec::new())
+        fn features(&self) -> Result<Vec<OptionalFeatureInfo>, ProviderError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![OptionalFeatureInfo {
+                name: "NetFx3".into(),
+                caption: Some(".NET Framework 3.5".into()),
+                enabled: true,
+            }])
         }
     }
 
-    struct StubWindowsUpdates;
+    struct StubWindowsUpdates(Arc<AtomicUsize>);
 
     impl WindowsUpdateSource for StubWindowsUpdates {
-        fn updates(&self) -> Result<Vec<crate::ports::WindowsUpdateInfo>, ProviderError> {
-            Ok(Vec::new())
+        fn updates(&self) -> Result<Vec<WindowsUpdateInfo>, ProviderError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![WindowsUpdateInfo {
+                kb: "KB5043076".into(),
+                title: Some("Security Update".into()),
+                classification: Some("Security".into()),
+                install_date: None,
+                removable: true,
+            }])
         }
     }
 
@@ -246,18 +282,14 @@ mod tests {
 
     #[test]
     fn default_windows_registers_all_providers_in_canonical_order() {
-        let engine = DiscoveryEngine::default_windows(
-            DiscoverySources {
-                fs: Arc::new(InMemoryFileSystem::new()),
-                registry: Arc::new(MockRegistry::new()),
-                msi_products: Arc::new(StubMsiProducts),
-                appx_packages: Arc::new(StubAppxPackages),
-                optional_features: Arc::new(StubOptionalFeatures),
-                windows_updates: Arc::new(StubWindowsUpdates),
-                signature_verifier: Arc::new(StubSignatureVerifier),
+        let engine = window_engine(
+            DiscoveryOptions {
+                include_windows_features: true,
+                include_windows_updates: true,
+                ..DiscoveryOptions::default()
             },
-            &SystemPaths::default(),
-            DiscoveryOptions::default(),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
         );
 
         assert_eq!(
@@ -282,5 +314,149 @@ mod tests {
                 "windows-update"
             ]
         );
+    }
+
+    fn window_engine(
+        options: DiscoveryOptions,
+        feature_calls: Arc<AtomicUsize>,
+        update_calls: Arc<AtomicUsize>,
+    ) -> DiscoveryEngine {
+        let paths = SystemPaths {
+            windows_dir: Some(PathBuf::from(r"C:\Windows")),
+            ..SystemPaths::default()
+        };
+        DiscoveryEngine::default_windows(
+            DiscoverySources {
+                fs: Arc::new(InMemoryFileSystem::new()),
+                registry: Arc::new(MockRegistry::new()),
+                msi_products: Arc::new(StubMsiProducts),
+                appx_packages: Arc::new(StubAppxPackages),
+                optional_features: Arc::new(StubOptionalFeatures(feature_calls)),
+                windows_updates: Arc::new(StubWindowsUpdates(update_calls)),
+                signature_verifier: Arc::new(StubSignatureVerifier),
+            },
+            &paths,
+            options,
+        )
+    }
+
+    #[test]
+    fn default_scan_never_invokes_windows_component_sources() {
+        let features = Arc::new(AtomicUsize::new(0));
+        let updates = Arc::new(AtomicUsize::new(0));
+        let engine = window_engine(
+            DiscoveryOptions {
+                verify_signatures: false,
+                scan_orphans: false,
+                ..DiscoveryOptions::default()
+            },
+            features.clone(),
+            updates.clone(),
+        );
+        assert_eq!(
+            engine
+                .providers
+                .iter()
+                .map(|provider| provider.name())
+                .collect::<Vec<_>>(),
+            [
+                "registry",
+                "msi",
+                "appx",
+                "winget",
+                "scoop",
+                "chocolatey",
+                "steam",
+                "epic",
+                "gog",
+                "ea",
+                "ubisoft"
+            ]
+        );
+        let report = engine.discover();
+        assert_eq!(features.load(Ordering::SeqCst), 0);
+        assert_eq!(updates.load(Ordering::SeqCst), 0);
+        assert!(report
+            .apps
+            .iter()
+            .all(|app| !app.source.is_windows_component()));
+    }
+
+    #[test]
+    fn opting_in_invokes_only_the_requested_component_source() {
+        let features = Arc::new(AtomicUsize::new(0));
+        let updates = Arc::new(AtomicUsize::new(0));
+        let engine = window_engine(
+            DiscoveryOptions {
+                verify_signatures: false,
+                scan_orphans: false,
+                include_windows_features: true,
+                include_windows_updates: false,
+            },
+            features.clone(),
+            updates.clone(),
+        );
+        let report = engine.discover();
+        assert_eq!(features.load(Ordering::SeqCst), 1);
+        assert_eq!(updates.load(Ordering::SeqCst), 0);
+        let feature = report
+            .apps
+            .iter()
+            .find(|app| app.source == crate::model::AppSource::WindowsFeature)
+            .expect("opted-in feature is discovered");
+        assert_eq!(feature.id, "winfeature:NetFx3");
+        assert!(feature
+            .quiet_uninstall_string
+            .as_deref()
+            .is_some_and(|command| {
+                command.contains(r"\System32\dism.exe") && command.contains("/FeatureName:NetFx3")
+            }));
+        assert!(report
+            .apps
+            .iter()
+            .all(|app| app.source != crate::model::AppSource::WindowsUpdate));
+    }
+
+    #[test]
+    fn windows_component_entries_keep_force_leftover_and_system_root_guards() {
+        let engine = window_engine(
+            DiscoveryOptions {
+                verify_signatures: false,
+                scan_orphans: false,
+                include_windows_features: true,
+                include_windows_updates: true,
+            },
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let report = engine.discover();
+        let feature = report
+            .apps
+            .iter()
+            .find(|app| app.source == crate::model::AppSource::WindowsFeature)
+            .unwrap();
+        let update = report
+            .apps
+            .iter()
+            .find(|app| app.source == crate::model::AppSource::WindowsUpdate)
+            .unwrap();
+        assert_eq!(
+            crate::force::force_eligibility(feature, false),
+            Err(crate::force::ForceIneligibility::WindowsComponent)
+        );
+        assert_eq!(
+            crate::force::force_eligibility(update, false),
+            Err(crate::force::ForceIneligibility::WindowsComponent)
+        );
+        assert!(feature.source.skips_leftovers());
+        assert!(update.source.skips_leftovers());
+        assert!(feature
+            .quiet_uninstall_string
+            .as_deref()
+            .is_some_and(|c| { c.contains(r"\System32\dism.exe") }));
+        assert!(update
+            .quiet_uninstall_string
+            .as_deref()
+            .is_some_and(|c| { c.contains(r"\System32\wusa.exe") }));
     }
 }

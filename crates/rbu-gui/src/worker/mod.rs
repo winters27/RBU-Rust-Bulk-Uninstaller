@@ -18,12 +18,13 @@ use std::time::Duration;
 use egui::Context;
 use rbu_core::util::{normalize_path_key, paths_overlap, InstallOwnerIndex};
 use rbu_core::{
-    is_dead_registry_entry, remove_dead_registry_entries, AppEntry, CleanupOptions, CleanupReport,
-    ConfidenceLevel, DeadRegistryRemovalResult, DeleteMode, DiscoveryReport, ElevationError,
-    FileSystem, ForceIneligibility, JunkCandidate, JunkFailure, ProgramFilesReport,
-    ProgramFilesScanner, QueueControl, QueueEvent, QueueEvents, QueueSummary, RbulPreset,
-    RealFileSystem, RegistryKey, RemoveOutcome, StartupEntry, StartupError, StartupListing,
-    StartupManager, StartupScope, StartupSource, UninstallQueue,
+    is_dead_registry_entry, remove_dead_registry_entries, AppEntry, AppSource, CleanupOptions,
+    CleanupReport, ConfidenceLevel, DeadRegistryRemovalResult, DeleteMode, DiscoveryReport,
+    ElevationError, FileSystem, ForceDeps, ForceIneligibility, ForceOptions, ForceQueue,
+    JunkCandidate, JunkFailure, ProgramFilesReport, ProgramFilesScanner, QueueControl, QueueEvent,
+    QueueEvents, QueueSummary, RbulPreset, RealFileSystem, RegistryKey, RemoveOutcome,
+    StartupEntry, StartupError, StartupListing, StartupManager, StartupScope, StartupSource,
+    UninstallQueue,
 };
 
 use crate::state::export::ExportFormat;
@@ -45,7 +46,15 @@ pub enum GuiCommand {
         entry: Box<StartupEntry>,
     },
     RescanLeftovers,
-    Rescan,
+    Rescan {
+        include_windows_features: bool,
+        include_windows_updates: bool,
+    },
+    /// Lazily discover one opt-in Windows component provider and merge it into
+    /// the already-loaded catalog.
+    LoadWindowsComponent {
+        source: AppSource,
+    },
     StartUninstall {
         app_ids: Vec<String>,
         options: WizardOptions,
@@ -175,6 +184,10 @@ pub enum GuiEvent {
     },
     ScanStarted,
     AppsLoaded(DiscoveryReport),
+    WindowsComponentsLoaded {
+        source: AppSource,
+        report: DiscoveryReport,
+    },
     /// Uninstaller executables that resolved for the last scan, so row actions can
     /// be enabled without touching the filesystem from `App::ui`.
     UninstallerPaths(BTreeMap<String, PathBuf>),
@@ -336,6 +349,7 @@ struct ActiveQueue {
     startup_before: Vec<StartupEntry>,
     events: QueueEvents,
     handle: thread::JoinHandle<QueueSummary>,
+    force: bool,
 }
 
 /// An update download running on its own thread so it can be cancelled.
@@ -359,9 +373,6 @@ struct CleanupContext {
     /// Force runs always require a registry backup, regardless of the per-run
     /// toggle or what a caller sends in `GuiCommand::Cleanup`.
     force_backup: bool,
-    /// Force-mode post hooks run once after leftover cleanup.
-    hooks: Option<rbu_core::HookConfig>,
-    hook_timeout: Duration,
 }
 
 fn same_removed_entry(
@@ -420,6 +431,10 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
     let loaded_state = load_state(&state_path);
     let mut protected_ids = loaded_state.state.protected_ids.clone();
     let portable_folders = loaded_state.state.custom_portable_folders.clone();
+    runtime.set_windows_component_filters(
+        loaded_state.state.filters.show_windows_features,
+        loaded_state.state.filters.show_windows_updates,
+    );
     if let Some(warning) = loaded_state.warning {
         warnings.push(warning);
     }
@@ -440,17 +455,6 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
         },
     );
 
-    // Initial history snapshot here, so the History menu is ready with no
-    // filesystem access on the UI thread.
-    load_history_snapshot(&ctx, &events, &history_path);
-
-    // Best-effort cleanup of updater staging left by an earlier run. This thread
-    // is already off the UI path, and a locked entry is skipped silently.
-    let removed = rbu_win32::cleanup_stale_update_temp();
-    if removed > 0 {
-        tracing::debug!(removed, "removed stale updater temp entries");
-    }
-
     let mut last_apps: Vec<AppEntry> = Vec::new();
     let mut cleanup_context: Option<CleanupContext> = None;
     let discovery_loaded = true;
@@ -464,6 +468,14 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
         &mut enrichment_generation,
     );
     let _ = discovery_loaded;
+
+    // Initial history snapshot and updater-temp cleanup run after the first
+    // scan so the app list and background enrichment are started immediately.
+    load_history_snapshot(&ctx, &events, &history_path);
+    let removed = rbu_win32::cleanup_stale_update_temp();
+    if removed > 0 {
+        tracing::debug!(removed, "removed stale updater temp entries");
+    }
 
     let mut active: Option<ActiveQueue> = None;
     let mut update_job: Option<UpdateJob> = None;
@@ -545,9 +557,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                             candidates: report.candidates.clone(),
                             uninstalled,
                             remaining,
-                            force_backup: false,
-                            hooks: None,
-                            hook_timeout: Duration::ZERO,
+                            force_backup: active_queue.force,
                         });
                         emit(
                             &ctx,
@@ -660,8 +670,6 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                             uninstalled: vec![app],
                             remaining,
                             force_backup: false,
-                            hooks: None,
-                            hook_timeout: Duration::ZERO,
                         });
                         report
                     }
@@ -779,7 +787,14 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 }
                 Err(message) => emit(&ctx, &events, GuiEvent::OperationFailed(message.to_owned())),
             },
-            GuiCommand::Rescan => {
+            GuiCommand::Rescan {
+                include_windows_features,
+                include_windows_updates,
+            } => {
+                runtime.set_windows_component_filters(
+                    include_windows_features,
+                    include_windows_updates,
+                );
                 scan(
                     &runtime,
                     &ctx,
@@ -788,6 +803,35 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     &mut cleanup_context,
                     &enrichment,
                     &mut enrichment_generation,
+                );
+            }
+            GuiCommand::LoadWindowsComponent { source } => {
+                let Some(component_report) = runtime.discover_windows_component(source) else {
+                    emit(
+                        &ctx,
+                        &events,
+                        GuiEvent::OperationFailed("Unsupported Windows component source".into()),
+                    );
+                    continue;
+                };
+                let failures = component_report.failures;
+                let mut apps = std::mem::take(&mut last_apps);
+                apps.retain(|app| app.source != source);
+                apps.extend(component_report.apps);
+                let mut apps = rbu_core::dedupe::dedupe(apps);
+                apps.sort_by(|left, right| {
+                    rbu_core::util::cmp_ignore_case(&left.display_name, &right.display_name)
+                        .then_with(|| left.id.cmp(&right.id))
+                });
+                last_apps = apps.clone();
+                cleanup_context = None;
+                emit(
+                    &ctx,
+                    &events,
+                    GuiEvent::WindowsComponentsLoaded {
+                        source,
+                        report: DiscoveryReport { apps, failures },
+                    },
                 );
             }
             GuiCommand::StartUninstall { app_ids, options } => {
@@ -804,11 +848,10 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     continue;
                 }
                 if options.mode == UninstallMode::Force {
-                    // Force Uninstall never creates an UninstallQueue and never
-                    // launches a native uninstaller: go straight to the
-                    // leftover scanner with every other installed app kept in
-                    // the safety remaining index.
-                    let (mut eligible, skipped) = force_preflight(&apps, &protected_ids);
+                    // Force Uninstall never launches a native uninstaller, but
+                    // it runs through its own cancellable queue so Abort and
+                    // Terminate Hung stay live during Force hooks and removal.
+                    let (eligible, skipped) = force_preflight(&apps, &protected_ids);
                     if eligible.is_empty() {
                         let details = skipped
                             .iter()
@@ -837,73 +880,36 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         );
                     }
                     let run_options = options.uninstall_options();
-                    let dry_run = run_options.dry_run;
-                    let hooks = hook_config_from(&options);
-                    let hook_timeout = run_options.timeout;
-                    if !dry_run {
-                        if let Some(raw) = hooks.command_for(rbu_core::HookPhase::Pre) {
-                            let mut approved = Vec::new();
-                            for app in eligible {
-                                match run_worker_hook(
-                                    &runtime,
-                                    raw,
-                                    &app,
-                                    rbu_core::HookPhase::Pre,
-                                    hook_timeout,
-                                ) {
-                                    Ok(()) => approved.push(app),
-                                    Err(message) => {
-                                        let message =
-                                            format!("pre-uninstall hook failed: {message}");
-                                        tracing::warn!(
-                                            app_id = %app.id,
-                                            message = %message,
-                                            "Force Uninstall skipped app after pre-hook failure"
-                                        );
-                                        emit(
-                                            &ctx,
-                                            &events,
-                                            GuiEvent::HookAppFailed {
-                                                app_id: app.id.clone(),
-                                                display_name: app.display_name.clone(),
-                                                message,
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                            eligible = approved;
-                        }
-                    }
-                    let remaining = force_remaining_apps(&last_apps, &eligible);
-                    tracing::info!(
-                        apps = eligible.len(),
-                        remaining = remaining.len(),
-                        "starting Force Uninstall leftover scan (native uninstallers skipped)"
-                    );
-                    emit(&ctx, &events, GuiEvent::LeftoverScanning);
-                    let report = runtime.junk_scanner().scan(&eligible, &remaining);
-                    let task_scopes = scheduled_task_scopes(&runtime, &report.candidates);
-                    let post_hooks = (!dry_run && !hooks.is_empty()).then_some(hooks);
-                    cleanup_context = Some(CleanupContext {
-                        startup: Default::default(),
-                        removed_name: None,
-                        candidates: report.candidates.clone(),
-                        uninstalled: eligible,
-                        remaining,
-                        force_backup: true,
-                        hooks: post_hooks,
-                        hook_timeout,
+                    let force_options = ForceOptions {
+                        dry_run: run_options.dry_run,
+                        timeout: run_options.timeout,
+                        hooks: hook_config_from(&options),
+                        backup_root: runtime.backup_root(),
+                        delete_mode: DeleteMode::RecycleBin,
+                        auto_kill_locking_processes: run_options.auto_kill_locking_processes,
+                        protected_ids: protected_ids.clone(),
+                    };
+                    let force_deps = ForceDeps {
+                        launcher: runtime.launcher.clone(),
+                        process_control: runtime.process_control.clone(),
+                        registry: runtime.registry.clone(),
+                        registry_writer: runtime.registry_writer.clone(),
+                        fs: runtime.fs.clone(),
+                        remover: runtime.remover.clone(),
+                        writer: runtime.writer.clone(),
+                        startup: Some(runtime.startup.clone()),
+                        paths: runtime.paths.clone(),
+                    };
+                    let startup_before = runtime.startup.list().entries;
+                    let (queue, queue_events) =
+                        ForceQueue::new(eligible, force_options, force_deps);
+                    let handle = thread::spawn(move || queue.run());
+                    active = Some(ActiveQueue {
+                        startup_before,
+                        events: queue_events,
+                        handle,
+                        force: true,
                     });
-                    emit(
-                        &ctx,
-                        &events,
-                        GuiEvent::LeftoversReady {
-                            candidates: report.candidates,
-                            failures: report.failures,
-                            task_scopes,
-                        },
-                    );
                     continue;
                 }
                 let mut run_options = options.uninstall_options();
@@ -916,6 +922,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     startup_before,
                     events: queue_events,
                     handle,
+                    force: false,
                 });
             }
             GuiCommand::ResolveWindowTarget => {
@@ -1049,8 +1056,6 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                         uninstalled: vec![],
                         remaining: vec![],
                         force_backup: false,
-                        hooks: None,
-                        hook_timeout: Duration::ZERO,
                     });
                     emit(&ctx, &events, GuiEvent::StartupReview(Some(label)));
                 }
@@ -1098,9 +1103,6 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     );
                     continue;
                 };
-                let post_hooks = context.hooks.clone();
-                let post_hook_apps = context.uninstalled.clone();
-                let post_hook_timeout = context.hook_timeout;
                 let backup_registry = effective_backup(backup_registry, context.force_backup);
                 let selected: Vec<JunkCandidate> = context
                     .candidates
@@ -1206,33 +1208,6 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                     &choices,
                 );
                 emit(&ctx, &events, GuiEvent::CleanupFinished(report));
-                if let Some(config) = post_hooks {
-                    if let Some(raw) = config.command_for(rbu_core::HookPhase::Post) {
-                        for app in &post_hook_apps {
-                            if let Err(message) = run_worker_hook(
-                                &runtime,
-                                raw,
-                                app,
-                                rbu_core::HookPhase::Post,
-                                post_hook_timeout,
-                            ) {
-                                let warning = format!(
-                                    "Post-uninstall hook warning for {}: {message}",
-                                    app.display_name
-                                );
-                                tracing::warn!(
-                                    app_id = %app.id,
-                                    message = %warning,
-                                    "post-uninstall hook warning; cleanup result unchanged"
-                                );
-                                emit(&ctx, &events, GuiEvent::HookMessage { message: warning });
-                            }
-                        }
-                    }
-                    if let Some(context) = cleanup_context.as_mut() {
-                        context.hooks = None;
-                    }
-                }
             }
             GuiCommand::OpenInstallDir { app_id } => {
                 let Some(app) = last_apps.iter().find(|app| app.id == app_id) else {
@@ -1597,8 +1572,13 @@ fn scan(
     enrichment.cancel();
     emit(ctx, events, GuiEvent::ScanStarted);
     let report = runtime.discovery.discover();
-    let dead: BTreeMap<String, bool> = report
-        .apps
+    *last_apps = report.apps.clone();
+    *cleanup_context = None;
+    emit(ctx, events, GuiEvent::AppsLoaded(report));
+    // Kick off background signature/size work before any post-scan filesystem
+    // checks so it starts immediately with the rendered list.
+    begin_enrichment(ctx, events, enrichment, enrichment_generation, last_apps);
+    let dead: BTreeMap<String, bool> = last_apps
         .iter()
         .filter(|app| is_dead_registry_entry(app, runtime.fs.as_ref()))
         .map(|app| {
@@ -1611,20 +1591,15 @@ fn scan(
         .collect();
     // Resolve uninstaller executables on this thread: the row actions need the
     // answer but `App::ui` must never stat the filesystem.
-    let paths: BTreeMap<String, PathBuf> = report
-        .apps
+    let paths: BTreeMap<String, PathBuf> = last_apps
         .iter()
         .filter_map(|app| {
             rbu_core::uninstaller_executable(app, runtime.fs.as_ref())
                 .map(|path| (app.id.clone(), path))
         })
         .collect();
-    *last_apps = report.apps.clone();
-    *cleanup_context = None;
-    emit(ctx, events, GuiEvent::AppsLoaded(report));
     emit(ctx, events, GuiEvent::UninstallerPaths(paths));
     emit(ctx, events, GuiEvent::DeadRegistryReady(dead));
-    begin_enrichment(ctx, events, enrichment, enrichment_generation, last_apps);
 }
 
 /// Start one background enrichment generation for the scanned apps. Runs on the
@@ -1920,27 +1895,6 @@ fn hook_config_from(options: &WizardOptions) -> rbu_core::HookConfig {
     }
 }
 
-fn run_worker_hook(
-    runtime: &GuiRuntime,
-    raw: &str,
-    app: &AppEntry,
-    phase: rbu_core::HookPhase,
-    timeout: Duration,
-) -> Result<(), String> {
-    let spec = rbu_core::validate_hook(Some(raw), runtime.fs.as_ref())
-        .map_err(|error| format!("invalid hook command: {error}"))?
-        .ok_or_else(|| "hook command is empty".to_string())?;
-    let outcome = rbu_core::run_hook(runtime.launcher.as_ref(), &spec, app, phase, timeout)
-        .map_err(|error| format!("hook execution failed: {error}"))?;
-    if outcome.succeeded() {
-        Ok(())
-    } else {
-        Err(outcome
-            .message
-            .unwrap_or_else(|| "hook exited non-zero".into()))
-    }
-}
-
 /// Worker-side Force eligibility filter. Pure and shared with unit tests.
 fn force_preflight(
     apps: &[AppEntry],
@@ -1959,6 +1913,7 @@ fn force_preflight(
 
 /// Every installed app that was not force-uninstalled stays in the junk
 /// scanner's safety index, including ineligible apps from the same selection.
+#[cfg(test)]
 fn force_remaining_apps(all_apps: &[AppEntry], eligible: &[AppEntry]) -> Vec<AppEntry> {
     let eligible_ids: BTreeSet<&str> = eligible.iter().map(|app| app.id.as_str()).collect();
     all_apps
@@ -2515,7 +2470,13 @@ mod tests {
                 _ => panic!("a refused update command must fail the update"),
             }
         }
-        match busy_rejection(GuiCommand::Rescan, "busy") {
+        match busy_rejection(
+            GuiCommand::Rescan {
+                include_windows_features: false,
+                include_windows_updates: false,
+            },
+            "busy",
+        ) {
             GuiEvent::OperationFailed(message) => assert_eq!(message, "busy"),
             _ => panic!("any other refused command stays a generic failure"),
         }

@@ -85,7 +85,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install pinned Inno Setup
+      - name: Install Inno Setup 6.7.1
         shell: pwsh
         run: |
           choco install innosetup --version=6.7.1 --allow-downgrade --no-progress -y
@@ -99,11 +99,19 @@ jobs:
           if (-not $iscc) {
               throw 'ISCC.exe was not found after installing Inno Setup 6.7.1.'
           }
-          $info = (Get-Item -LiteralPath $iscc).VersionInfo
-          $rawVersion = if ($info.ProductVersion) { $info.ProductVersion } else { $info.FileVersion }
+          $rawVersion = @(
+              'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1',
+              'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1'
+          ) | ForEach-Object {
+              (Get-ItemProperty -LiteralPath $_ -Name DisplayVersion -ErrorAction SilentlyContinue).DisplayVersion
+          } | Where-Object { $_ } | Select-Object -First 1
+          if (-not $rawVersion) {
+              $info = (Get-Item -LiteralPath $iscc).VersionInfo
+              $rawVersion = if ($info.ProductVersion -and $info.ProductVersion -ne '0.0.0.0') { $info.ProductVersion } else { $info.FileVersion }
+          }
           $version = try { [version](($rawVersion -replace '[^0-9.].*$', '').TrimEnd('.')) } catch { $null }
           if (-not $version -or $version.Major -ne 6 -or $version.Minor -ne 7 -or $version.Build -ne 1) {
-              throw "Expected Inno Setup 6.7.1, found $rawVersion at $iscc."
+              throw "Expected Inno Setup 6.7.1, found '$rawVersion' at $iscc."
           }
           Write-Host "Using Inno Setup $rawVersion at $iscc"
 

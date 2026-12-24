@@ -41,6 +41,45 @@ pub const SOURCE_FILTERS: [(AppSource, &str); 14] = [
 ];
 
 /// Visibility toggles for the app table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppFilterChip {
+    SystemIncluded,
+    StoreExcluded,
+    OrphanedExcluded,
+    WindowsFeatures,
+    WindowsUpdates,
+    InvalidOnly,
+    UnsignedOnly,
+    ProtectedOnly,
+    Source(AppSource),
+    Drive(char),
+    Tag(AppTag),
+}
+
+impl AppFilterChip {
+    pub fn label(self) -> String {
+        match self {
+            Self::SystemIncluded => "System apps included".to_owned(),
+            Self::StoreExcluded => "Store/AppX excluded".to_owned(),
+            Self::OrphanedExcluded => "Orphaned excluded".to_owned(),
+            Self::WindowsFeatures => "Windows features".to_owned(),
+            Self::WindowsUpdates => "Windows updates".to_owned(),
+            Self::InvalidOnly => "Invalid uninstallers".to_owned(),
+            Self::UnsignedOnly => "Unsigned".to_owned(),
+            Self::ProtectedOnly => "Protected".to_owned(),
+            Self::Source(source) => {
+                let label = SOURCE_FILTERS
+                    .iter()
+                    .find_map(|(candidate, label)| (*candidate == source).then_some(*label))
+                    .unwrap_or("Unknown");
+                format!("Source: {label}")
+            }
+            Self::Drive(drive) => format!("Drive: {drive}:\\"),
+            Self::Tag(tag) => format!("Tag: {}", tag.label()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Filters {
@@ -87,19 +126,60 @@ impl Default for Filters {
 }
 
 impl Filters {
+    /// One removable chip per active filter, in sidebar order.
+    pub fn active_chips(&self) -> Vec<AppFilterChip> {
+        let mut chips = Vec::new();
+        if !self.hide_system {
+            chips.push(AppFilterChip::SystemIncluded);
+        }
+        if !self.show_store {
+            chips.push(AppFilterChip::StoreExcluded);
+        }
+        if !self.show_orphaned {
+            chips.push(AppFilterChip::OrphanedExcluded);
+        }
+        if self.show_windows_features {
+            chips.push(AppFilterChip::WindowsFeatures);
+        }
+        if self.show_windows_updates {
+            chips.push(AppFilterChip::WindowsUpdates);
+        }
+        if self.invalid_only {
+            chips.push(AppFilterChip::InvalidOnly);
+        }
+        if self.unsigned_only {
+            chips.push(AppFilterChip::UnsignedOnly);
+        }
+        if self.protected_only {
+            chips.push(AppFilterChip::ProtectedOnly);
+        }
+        chips.extend(self.sources.iter().copied().map(AppFilterChip::Source));
+        chips.extend(self.drives.iter().copied().map(AppFilterChip::Drive));
+        if let Some(tag) = self.tag_filter {
+            chips.push(AppFilterChip::Tag(tag));
+        }
+        chips
+    }
+
+    pub fn clear_chip(&mut self, chip: AppFilterChip) {
+        match chip {
+            AppFilterChip::SystemIncluded => self.hide_system = true,
+            AppFilterChip::StoreExcluded => self.show_store = true,
+            AppFilterChip::OrphanedExcluded => self.show_orphaned = true,
+            AppFilterChip::WindowsFeatures => self.show_windows_features = false,
+            AppFilterChip::WindowsUpdates => self.show_windows_updates = false,
+            AppFilterChip::InvalidOnly => self.invalid_only = false,
+            AppFilterChip::UnsignedOnly => self.unsigned_only = false,
+            AppFilterChip::ProtectedOnly => self.protected_only = false,
+            AppFilterChip::Source(source) => self.sources.retain(|item| *item != source),
+            AppFilterChip::Drive(drive) => self.drives.retain(|item| *item != drive),
+            AppFilterChip::Tag(_) => self.tag_filter = None,
+        }
+    }
+
     /// Toggles that differ from the defaults, for the "Clear filters" affordance.
     pub fn active_count(&self) -> usize {
-        usize::from(!self.hide_system)
-            + usize::from(!self.show_store)
-            + usize::from(!self.show_orphaned)
-            + usize::from(self.show_windows_features)
-            + usize::from(self.show_windows_updates)
-            + usize::from(self.invalid_only)
-            + usize::from(self.unsigned_only)
-            + usize::from(self.protected_only)
-            + usize::from(!self.sources.is_empty())
-            + usize::from(!self.drives.is_empty())
-            + usize::from(self.tag_filter.is_some())
+        self.active_chips().len()
     }
 
     pub fn toggle_source(&mut self, source: AppSource) {
@@ -360,7 +440,7 @@ mod tests {
         let mut filters = Filters::default();
         filters.toggle_source(AppSource::Msi);
         filters.toggle_source(AppSource::Steam);
-        assert_eq!(filters.active_count(), 1);
+        assert_eq!(filters.active_count(), 2);
         assert!(filters.matches(&AppEntry::new("msi", "MSI", AppSource::Msi)));
         assert!(filters.matches(&AppEntry::new("steam", "Steam", AppSource::Steam)));
         assert!(!filters.matches(&AppEntry::new("reg", "Registry", AppSource::Registry)));

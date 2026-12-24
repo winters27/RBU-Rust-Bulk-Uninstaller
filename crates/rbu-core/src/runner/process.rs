@@ -4,6 +4,8 @@
 //! tested without spawning anything.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::command::CommandSpec;
@@ -25,6 +27,12 @@ pub enum RunnerError {
     Restore(String),
     #[error("AppX removal failed: {0}")]
     Appx(String),
+    #[error("operation aborted")]
+    Aborted,
+    #[error("operation terminated by user")]
+    Terminated,
+    #[error("operation timed out")]
+    TimedOut,
 }
 
 impl RunnerError {
@@ -54,6 +62,78 @@ impl RunnerError {
 
     pub fn appx(message: impl Into<String>) -> Self {
         Self::Appx(message.into())
+    }
+
+    pub fn aborted() -> Self {
+        Self::Aborted
+    }
+
+    pub fn terminated() -> Self {
+        Self::Terminated
+    }
+
+    pub fn timed_out() -> Self {
+        Self::TimedOut
+    }
+}
+
+/// Cooperative cancellation state shared by queue controls, hooks, Force
+/// stages and the AppX remover.
+#[derive(Debug, Clone, Default)]
+pub struct CancellationToken {
+    aborted: Arc<AtomicBool>,
+    terminated: Arc<AtomicBool>,
+}
+
+/// One observation of a [`CancellationToken`]. `Terminated` is one-shot so a
+/// stale Terminate Hung request never kills a later process.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CancelSignal {
+    #[default]
+    None,
+    Aborted,
+    Terminated,
+}
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A child operation id that shares the parent's Abort state but owns its
+    /// own one-shot Terminate Hung signal.
+    pub fn fork(&self) -> Self {
+        Self {
+            aborted: Arc::clone(&self.aborted),
+            terminated: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn abort(&self) {
+        self.aborted.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::SeqCst)
+    }
+
+    pub fn request_terminate(&self) {
+        self.terminated.store(true, Ordering::SeqCst);
+    }
+
+    pub fn clear_terminate(&self) {
+        self.terminated.store(false, Ordering::SeqCst);
+    }
+
+    /// Poll once. Abort wins over a pending Terminate Hung request.
+    pub fn signal(&self) -> CancelSignal {
+        if self.is_aborted() {
+            CancelSignal::Aborted
+        } else if self.terminated.swap(false, Ordering::SeqCst) {
+            CancelSignal::Terminated
+        } else {
+            CancelSignal::None
+        }
     }
 }
 
@@ -107,4 +187,25 @@ impl Sleeper for SystemSleeper {
 /// Removes an AppX/MSIX package by full package name.
 pub trait AppxRemover: Send + Sync {
     fn remove(&self, package_full_name: &str) -> Result<(), RunnerError>;
+
+    /// Remove one package while cooperatively polling `cancel`. `poll` advances
+    /// the caller's control channel and must be cheap and non-blocking.
+    ///
+    /// The default keeps older mock implementations source-compatible and only
+    /// checks cancellation before starting; process-backed implementations
+    /// override this to terminate the child tree mid-removal.
+    fn remove_with_cancel(
+        &self,
+        package_full_name: &str,
+        _timeout: Duration,
+        cancel: &CancellationToken,
+        poll: &dyn Fn(),
+    ) -> Result<(), RunnerError> {
+        poll();
+        match cancel.signal() {
+            CancelSignal::Aborted => Err(RunnerError::aborted()),
+            CancelSignal::Terminated => Err(RunnerError::terminated()),
+            CancelSignal::None => self.remove(package_full_name),
+        }
+    }
 }

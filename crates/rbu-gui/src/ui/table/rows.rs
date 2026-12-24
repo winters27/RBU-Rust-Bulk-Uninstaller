@@ -364,10 +364,18 @@ pub(super) fn row(
             quiet_cell(ui, view.app.quiet_support);
         });
     }
+    let mut boot_target = None;
     if view.columns.boot {
         row.col(|ui| {
-            boot_cell(ui, view.model.startup_presence(view.app_id), &view.tokens);
+            boot_target = boot_cell(
+                ui,
+                view.model.startup_links().app_links(view.app_id),
+                &view.tokens,
+            );
         });
+    }
+    if let Some(entry_id) = boot_target {
+        view.actions.push(RowAction::OpenStartupEntry(entry_id));
     }
 
     let response = row.response();
@@ -391,84 +399,33 @@ pub(super) fn row(
 
 fn boot_cell(
     ui: &mut Ui,
-    presence: crate::state::startup::StartupPresence,
+    links: Option<&crate::state::startup::AppStartupLinks>,
     tokens: &theme::Tokens,
-) {
+) -> Option<String> {
     use crate::state::startup::StartupPresence;
-    let color = match presence {
-        StartupPresence::Enabled(_) => tokens.boot_enabled,
-        StartupPresence::Disabled => tokens.boot_disabled,
-        StartupPresence::None => tokens.text_faint,
+    let Some(links) = links else {
+        crate::ui::table_pill_colored(
+            ui,
+            "None",
+            tokens.boot_none,
+            "Not linked to any startup entry",
+        );
+        return None;
     };
-    let tooltip = boot_tooltip(presence);
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
-    match presence {
-        StartupPresence::None => {
-            let galley =
-                ui.painter()
-                    .layout_no_wrap("—".to_owned(), FontId::proportional(11.5), color);
-            ui.painter().galley(
-                pos2(
-                    rect.center().x - galley.size().x / 2.0,
-                    rect.center().y - galley.size().y / 2.0,
-                ),
-                galley,
-                color,
-            );
-        }
-        StartupPresence::Enabled(_) | StartupPresence::Disabled => {
-            paint_power_icon(ui.painter(), rect.center(), color);
-        }
-    }
-    response.on_hover_text(tooltip.as_ref());
-}
-
-/// Crisp 12px power glyph: an open 9px circle with a centered top stem, both
-/// drawn as 1.5px strokes around a half-pixel-snapped centre.
-fn paint_power_icon(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
-    let center = pos2(
-        (center.x * 2.0).round() / 2.0,
-        (center.y * 2.0).round() / 2.0,
-    );
-    let stroke = Stroke::new(1.5, color);
-    let circle_center = pos2(center.x, center.y + 0.75);
-    let radius = 4.5;
-    let start = (-60.0_f32).to_radians();
-    let end = 240.0_f32.to_radians();
-    let steps = 32;
-    let mut arc = Vec::with_capacity(steps + 1);
-    for step in 0..=steps {
-        let angle = start + (end - start) * step as f32 / steps as f32;
-        arc.push(pos2(
-            circle_center.x + radius * angle.cos(),
-            circle_center.y + radius * angle.sin(),
-        ));
-    }
-    painter.add(egui::Shape::line(arc, stroke));
-    painter.add(egui::Shape::line(
-        vec![
-            pos2(center.x, center.y - 5.25),
-            pos2(center.x, center.y - 0.5),
-        ],
-        stroke,
-    ));
-}
-
-fn boot_tooltip(
-    presence: crate::state::startup::StartupPresence,
-) -> std::borrow::Cow<'static, str> {
-    use crate::state::startup::StartupPresence;
-    match presence {
-        StartupPresence::Enabled(1) => {
-            std::borrow::Cow::Borrowed("Starts with Windows (1 enabled)")
-        }
-        StartupPresence::Enabled(count) => {
-            std::borrow::Cow::Owned(format!("Starts with Windows ({count} enabled)"))
-        }
-        StartupPresence::Disabled => std::borrow::Cow::Borrowed("Startup entry disabled"),
-        StartupPresence::None => std::borrow::Cow::Borrowed("No startup entry linked"),
-    }
+    let (label, colors) = match links.presence {
+        StartupPresence::Enabled(_) => (links.pill_label.as_str(), tokens.boot_enabled),
+        StartupPresence::Disabled => (links.pill_label.as_str(), tokens.boot_disabled),
+        StartupPresence::None => ("None", tokens.boot_none),
+    };
+    if links.presence == StartupPresence::None {
+        crate::ui::table_pill_colored(ui, label, colors, "Not linked to any startup entry");
+        return None;
+    };
+    let response = crate::ui::table_pill_button(ui, label, colors, &links.tooltip);
+    response
+        .clicked()
+        .then(|| links.primary_entry_id().map(str::to_owned))
+        .flatten()
 }
 
 /// Paint one collapsible group header row. The content spans every column, so
@@ -1156,132 +1113,97 @@ mod tests {
     }
 
     #[test]
-    fn boot_cell_paints_green_enabled_red_disabled_power_icon_and_dash_when_unlinked() {
+    fn boot_cell_paints_fluent_pills_including_neutral_none_when_unlinked() {
         use crate::state::startup::StartupPresence;
-        use crate::test_support::{text_color, texts};
+        use crate::test_support::{text_color, texts, THEMES};
 
-        for presence in [
-            StartupPresence::Enabled(1),
-            StartupPresence::Enabled(3),
-            StartupPresence::Disabled,
-            StartupPresence::None,
-        ] {
-            let ctx = egui::Context::default();
-            theme::install_fonts(&ctx);
-            let mut painted_tokens = None;
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(300.0, 80.0),
-                )),
-                ..Default::default()
-            };
-            let output = ctx.run_ui(input, |ui| {
-                let tokens = *theme::tokens(ui);
-                painted_tokens = Some(tokens);
-                ui.allocate_ui(Vec2::new(60.0, 24.0), |ui| {
-                    boot_cell(ui, presence, &tokens);
-                });
-            });
-            let shapes = output.shapes;
-            let tokens = painted_tokens.expect("tokens were captured");
-            let paths: Vec<(usize, bool, Color32, f32, Rect)> = shapes
-                .iter()
-                .filter_map(|clipped| match &clipped.shape {
-                    egui::Shape::Path(path) if path.stroke.width > 0.0 => {
-                        let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
-                        let (mut top, mut bottom) = (f32::INFINITY, f32::NEG_INFINITY);
-                        for point in &path.points {
-                            left = left.min(point.x);
-                            right = right.max(point.x);
-                            top = top.min(point.y);
-                            bottom = bottom.max(point.y);
-                        }
-                        Some((
-                            path.points.len(),
-                            path.closed,
-                            match &path.stroke.color {
-                                egui::epaint::ColorMode::Solid(color) => *color,
-                                _ => Color32::TRANSPARENT,
-                            },
-                            path.stroke.width,
-                            Rect::from_min_max(pos2(left, top), pos2(right, bottom)),
-                        ))
-                    }
-                    _ => None,
-                })
-                .collect();
-            if !matches!(presence, StartupPresence::None) {
-                let expected = match presence {
-                    StartupPresence::Enabled(_) => tokens.boot_enabled,
-                    StartupPresence::Disabled => tokens.boot_disabled,
-                    StartupPresence::None => tokens.text_faint,
+        for theme_setting in THEMES {
+            let cases: Vec<(StartupPresence, Option<&str>)> = vec![
+                (StartupPresence::Enabled(1), Some("On")),
+                (StartupPresence::Enabled(2), Some("On (2)")),
+                (StartupPresence::Disabled, Some("Off")),
+                (StartupPresence::None, None),
+            ];
+            for (presence, label) in cases {
+                let ctx = egui::Context::default();
+                theme::install_fonts(&ctx);
+                let mut painted_tokens = None;
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(300.0, 80.0),
+                    )),
+                    ..Default::default()
                 };
-                assert_eq!(
-                    paths.len(),
-                    2,
-                    "power icon is an open arc plus a centered stem"
-                );
-                assert!(
-                    paths.iter().all(|(_, closed, color, width, _)| !*closed
-                        && (*width - 1.5).abs() < 0.01
-                        && *color == expected),
-                    "power icon stroke mismatch for {presence:?}: {paths:?}"
-                );
-                assert!(
-                    paths.iter().any(|(points, _, _, _, _)| *points > 10),
-                    "power icon arc is missing"
-                );
-                let stem = paths
-                    .iter()
-                    .find(|(points, _, _, _, _)| *points == 2)
-                    .expect("power icon stem is missing");
-                let bounds = paths
-                    .iter()
-                    .fold(None::<Rect>, |bounds, (_, _, _, _, rect)| {
-                        Some(match bounds {
-                            Some(existing) => existing.union(*rect),
-                            None => *rect,
-                        })
-                    })
-                    .expect("power icon has painted bounds");
-                assert!(
-                    (bounds.center().x - stem.4.center().x).abs() < 0.01,
-                    "power icon stem is not centered: {stem:?} in {bounds:?}"
-                );
-                assert!(
-                    (bounds.width() - 9.0).abs() < 0.05 && (bounds.height() - 10.5).abs() < 0.05,
-                    "power icon proportions drifted: {bounds:?}"
-                );
-            }
-            let painted_text = texts(&shapes);
-            match presence {
-                StartupPresence::None => {
-                    assert!(paths.is_empty());
-                    assert!(painted_text.iter().any(|(text, _)| text == "—"));
-                    assert_eq!(text_color(&shapes, "—"), Some(tokens.text_faint));
-                }
-                StartupPresence::Enabled(_) | StartupPresence::Disabled => {
-                    assert!(!painted_text.iter().any(|(text, _)| text == "—"));
+                let links = label.map(|label| crate::state::startup::AppStartupLinks {
+                    entries: vec![crate::state::startup::StartupLinkSummary {
+                        entry_id: "entry-1".to_owned(),
+                        name: "Acme".to_owned(),
+                        source: rbu_core::StartupSource::Run,
+                        scope: rbu_core::StartupScope::User,
+                        enabled: matches!(presence, StartupPresence::Enabled(_)),
+                        meta: "Run · User".to_owned(),
+                        tooltip: "Acme · Run · User · Enabled · open in Startup Manager".to_owned(),
+                    }],
+                    presence,
+                    pill_label: label.to_owned(),
+                    tooltip: "Acme — Run · User · Enabled\nClick to open in Startup Manager"
+                        .to_owned(),
+                });
+                let output = ctx.run_ui(input, |ui| {
+                    let tokens = *theme::tokens(ui);
+                    painted_tokens = Some(tokens);
+                    ui.allocate_ui(Vec2::new(60.0, 24.0), |ui| {
+                        let _ = boot_cell(ui, links.as_ref(), &tokens);
+                    });
+                });
+                let shapes = output.shapes;
+                let tokens = painted_tokens.expect("tokens were captured");
+                let painted = texts(&shapes);
+                match presence {
+                    StartupPresence::None => {
+                        assert!(painted.iter().any(|(text, _)| text == "None"));
+                        assert_eq!(text_color(&shapes, "None"), Some(tokens.boot_none.text));
+                        let text_center = texts(&shapes)
+                            .into_iter()
+                            .find(|(text, _)| text == "None")
+                            .map(|(_, rect)| rect.center())
+                            .expect("None pill text");
+                        assert!(shapes.iter().any(|clipped| match &clipped.shape {
+                            egui::Shape::Rect(rect) => {
+                                rect.rect.contains(text_center)
+                                    && rect.fill == tokens.boot_none.fill
+                                    && rect.corner_radius.nw == 9
+                                    && (rect.rect.height() - 20.0).abs() < 0.1
+                            }
+                            _ => false,
+                        }));
+                    }
+                    StartupPresence::Enabled(_) | StartupPresence::Disabled => {
+                        let expected_label = label.expect("linked rows have a pill label");
+                        assert!(
+                            painted.iter().any(|(text, _)| text == expected_label),
+                            "{theme_setting:?}: expected Boot pill {expected_label:?}, got {:?}",
+                            painted
+                        );
+                        let pill = if matches!(presence, StartupPresence::Enabled(_)) {
+                            tokens.boot_enabled
+                        } else {
+                            tokens.boot_disabled
+                        };
+                        assert_eq!(text_color(&shapes, expected_label), Some(pill.text));
+                        assert!(
+                            shapes.iter().any(|clipped| matches!(
+                                &clipped.shape,
+                                egui::Shape::Rect(rect) if rect.fill == pill.fill
+                            )),
+                            "{theme_setting:?}: Boot pill fill missing"
+                        );
+                        assert!(!painted.iter().any(|(text, _)| text == "—"));
+                    }
                 }
             }
         }
-        assert_eq!(
-            boot_tooltip(StartupPresence::Enabled(1)),
-            "Starts with Windows (1 enabled)"
-        );
-        assert_eq!(
-            boot_tooltip(StartupPresence::Enabled(4)),
-            "Starts with Windows (4 enabled)"
-        );
-        assert_eq!(
-            boot_tooltip(StartupPresence::Disabled),
-            "Startup entry disabled"
-        );
-        assert_eq!(
-            boot_tooltip(StartupPresence::None),
-            "No startup entry linked"
-        );
     }
 
     #[test]

@@ -223,6 +223,27 @@ impl RbuApp {
         if self.tab == Tab::Applications {
             self.show_warnings(ui);
         }
+        let chips = self.model.filters.active_chips();
+        if !chips.is_empty() {
+            let labels: Vec<String> = chips.iter().map(|chip| chip.label()).collect();
+            let bar = ui::active_filter_bar(ui, &labels);
+            let mut changed = false;
+            if let Some(index) = bar.dismissed {
+                if let Some(chip) = chips.get(index) {
+                    self.model.filters.clear_chip(*chip);
+                    changed = true;
+                }
+            }
+            if bar.clear_all {
+                self.model.filters = Default::default();
+                changed = true;
+            }
+            if changed {
+                self.model.recompute();
+                self.settings_dirty = true;
+            }
+            ui.add_space(6.0);
+        }
 
         if !self.engine_ready && self.model.apps.is_empty() {
             ui.add_space(20.0);
@@ -309,6 +330,22 @@ impl RbuApp {
         }
         let _ =
             bar_response.on_hover_text("Checking signatures and folder sizes in the background");
+        if self.windows_features_loading || self.windows_updates_loading {
+            let label = match (self.windows_features_loading, self.windows_updates_loading) {
+                (true, true) => "Loading Windows features and updates…",
+                (true, false) => "Loading Windows features…",
+                (false, true) => "Loading Windows updates…",
+                (false, false) => "",
+            };
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(10.0));
+                ui.label(
+                    egui::RichText::new(label)
+                        .size(11.0)
+                        .color(tokens.text_muted),
+                );
+            });
+        }
         ui.add_space(4.0);
         let inspector_open = self.tab != Tab::Startup
             && (self.model.focused_app().is_some() || self.inspector_last_app.is_some());
@@ -455,6 +492,9 @@ impl RbuApp {
         );
         if output.filters_changed || output.layout_changed || output.group_by_changed {
             self.settings_dirty = true;
+        }
+        if output.filters_changed {
+            self.sync_windows_component_filters();
         }
     }
 
@@ -721,8 +761,10 @@ impl RbuApp {
         let Some(entry) = self.startup.focused_entry().cloned() else {
             return;
         };
-        let owner = entry
-            .owner(self.model.install_owners())
+        let owner = self
+            .model
+            .startup_links()
+            .owner_for_entry(&entry.id)
             .map(|(app_id, name)| (app_id.to_owned(), name.to_owned()));
         let range = ui::inspector::width_range(ctx.content_rect().width());
         let min = *range.start();

@@ -41,7 +41,7 @@ RBU is an independent, clean-room Rust rewrite of [Bulk Crap Uninstaller (BCU)](
 
 | Dark | Light |
 | --- | --- |
-| ![RBU v0.6.0 Dark Theme](assets/screenshot-dark.png) | ![RBU v0.6.0 Light Theme](assets/screenshot-light.png) |
+| ![RBU v0.7.0 Dark Theme](assets/screenshot-dark.png) | ![RBU v0.7.0 Light Theme](assets/screenshot-light.png) |
 
 ### RBU vs BCU comparison
 
@@ -49,11 +49,11 @@ https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
 
 ## Highlights
 
-- **12-Source Parallel Discovery:** Scans Registry (HKLM/HKCU 32- and 64-bit), MSI, Microsoft Store/MSIX, Winget, Scoop, Chocolatey, Steam, Epic, GOG, EA App, Ubisoft Connect, orphaned folders, and custom portable app folders.
-- **Modern 4-Zone Fluent UI:** Collapsible filter sidebar, grouped virtualized table (`New programs` by default, `Source`, `Publisher`, `Certificate`, `Install date`, `Size`), resizable **Disk Footprint** treemap with hover sync, slide-over **Inspector**, Dark/Light/System themes, and configurable Classic BCU row tinting.
-- **Smart Bulk & Force Uninstall:** Runs interactive installers before quiet ones, supports opt-in parallel non-MSI execution (with serialized MSI), Chromium-aware exit verification, manual **Retry** / **Terminate Hung**, pre/post hooks, and **Force Uninstall** for broken uninstallers.
-- **Safe Leftover & Registry Cleanup:** Confidence-scored cleanup (`VeryGood` to `Bad`) for leftover folders, AppData/ProgramData, shortcuts, registry keys, scheduled tasks, dead uninstall entries, and unclaimed Program Files folders.
-- **Fast Triage & Power Tools:** Background signature verification and folder sizing, persistent cross-search selection + **Selected Apps** popover, field/regex search, local tags (`Safe`, `Bloatware`, `Caution`), **Target Window** crosshair + `.lnk`/folder drag-and-drop matching, reusable `.rbul` presets (GUI & CLI), Startup Manager with inline toggles, default-browser web search, uninstall history, and SHA-256 verified in-app updates.
+- **14-Source Parallel Discovery:** Scans Registry (HKLM/HKCU 32- and 64-bit), MSI, Microsoft Store/MSIX, Winget, Scoop, Chocolatey, Steam, Epic, GOG, EA App, Ubisoft Connect, orphaned/portable app folders, plus opt-in Windows Optional Features and removable Windows Updates.
+- **Modern 4-Zone Fluent UI:** Redesigned Startup Manager with a 2-column collapsible sidebar, status rails, synced source/scope pills, warning banner, and bidirectional **Boot** ↔ Startup Manager jumps. Applications adds `DRIVES` filtering, shared resizable table columns, pinned active-filter chips, grouped virtualized table (`New programs` by default, `Source`, `Publisher`, `Certificate`, `Install date`, `Size`), resizable **Disk Footprint** treemap with app icons and hover sync, slide-over **Inspector**, Dark/Light/System themes, and configurable Classic BCU row tinting.
+- **Smart Bulk & Force Uninstall:** Runs interactive installers before quiet ones, supports opt-in parallel non-MSI execution (with serialized MSI), Chromium-aware exit verification, manual **Retry** / **Terminate Hung**, pre/post hooks, and **Force Uninstall** for broken uninstallers. Consistent **Abort** / **Terminate Hung** cancellation reaches Force hooks, removal stages, and AppX removal; Installer Quirks surface in CLI `--dry-run` and the Inspector.
+- **Safe Leftover & Registry Cleanup:** Confidence-scored cleanup (`VeryGood` to `Bad`) for leftover folders, AppData/ProgramData, shortcuts, registry keys, scheduled tasks, dead uninstall entries, and unclaimed Program Files folders, with dedicated `WindowsComponent` guards and an opt-in elevated delete-on-reboot fallback for locked leftovers.
+- **Fast Triage & Power Tools:** Background signature verification and folder sizing, persistent cross-search selection + **Selected Apps** popover, field/regex search, local tags (`Safe`, `Bloatware`, `Caution`), **Target Window** crosshair + `.lnk`/folder drag-and-drop matching, reusable `.rbul` presets and read-only `.bcul` list import (GUI & CLI), Startup Manager with inline toggles, default-browser web search, uninstall history, and SHA-256 verified in-app updates.
 
 ## Safety First
 
@@ -84,7 +84,7 @@ line in the same release's `SHA256SUMS.txt`. These fork builds are
 unsigned and do not carry GitHub attestations.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\rbu-0.6.3-x86_64-setup.exe
+Get-FileHash -Algorithm SHA256 .\rbu-0.7.0-x86_64-setup.exe
 ```
 
 ### Uninstall & cleanup
@@ -115,6 +115,10 @@ Run `rbu --help` or `rbu <command> --help` for full options.
 # List and filter installed apps
 rbu list --source winget --filter git
 
+# Filter by drive; optionally include lazy-loaded Windows components and updates
+rbu list --drive D:\ --json
+rbu list --include-features --include-updates
+
 # Preview an uninstall without making changes
 rbu uninstall "winget:Git.Git" --dry-run
 
@@ -123,14 +127,21 @@ rbu uninstall "winget:Git.Git" --quiet --restore-point --remove-junk good
 # Review the dry run before including settings and personal files.
 rbu uninstall "winget:Git.Git" --dry-run --remove-junk good --include-app-data
 
+# Register locked leftovers for deletion at next reboot (elevated, requires --remove-junk)
+rbu uninstall "winget:Git.Git" --quiet --remove-junk good --delete-on-reboot
+
 # Run a reusable .rbul preset (preview first)
 rbu uninstall --preset .\cleanup.rbul --dry-run --json
+
+# Import a read-only .bcul list; --dry-run shows detected Installer Quirks
+rbu uninstall --preset .\other-pc.bcul --dry-run
 
 # Maintenance utilities
 rbu scan-junk "winget:Git.Git"
 rbu dead-registry --dry-run
 rbu program-files --remove --dry-run
 rbu startup list
+rbu self-clean --dry-run
 rbu export apps.json
 rbu restore-point create --description "before cleanup"
 rbu update --check

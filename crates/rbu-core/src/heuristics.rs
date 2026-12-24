@@ -1,4 +1,8 @@
-//! Installer identification and silent-uninstall argument synthesis.
+//! Installer identification and quirk-driven silent-uninstall synthesis.
+//!
+//! The filesystem-aware pass scans PE markers once; installer-family behavior
+//! (quiet flags, exit policy, detached cleanup hints) is owned by
+//! [`crate::quirks`].
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -6,12 +10,13 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 
-use crate::command::{parse_command, CommandArgument, CommandSpec, ParsedCommand};
-use crate::model::{AppEntry, AppSource, InstallerType, QuietSupport};
+use crate::command::{parse_command, ParsedCommand};
+use crate::model::{AppEntry, InstallerType, QuietSupport};
 use crate::package_id::{
     choco_uninstall_command, scoop_uninstall_command, winget_uninstall_command,
 };
 use crate::ports::FileSystem;
+use crate::quirks;
 use crate::util::normalize_path_key;
 
 /// Only the beginning of an executable is scanned for installer markers.
@@ -39,39 +44,7 @@ enum Pending {
     Inspect {
         commands: Vec<ParsedCommand>,
         keys: Vec<String>,
-        signals: CommandSignals,
     },
-}
-
-/// Lowercased text fields reused by both classification passes.
-struct CommandSignals {
-    command: String,
-    registry: String,
-    file_name: String,
-}
-
-impl CommandSignals {
-    fn build(app: &AppEntry, commands: &[ParsedCommand], command: String) -> Self {
-        Self {
-            command,
-            registry: app
-                .registry_key
-                .as_ref()
-                .map(|key| key.path.to_ascii_lowercase())
-                .unwrap_or_default(),
-            file_name: program_file_name(commands),
-        }
-    }
-
-    fn has_msi(&self) -> bool {
-        self.command.contains("msiexec")
-            || self.command.contains("windowsinstaller")
-            || contains_msi_guid(&self.command)
-    }
-
-    fn has_inno(&self) -> bool {
-        self.registry.ends_with("_is1") || is_inno_uninstaller(&self.file_name)
-    }
 }
 
 /// Adds installer classification and quiet uninstall commands to discovered apps.
@@ -98,41 +71,31 @@ impl InstallerHeuristics {
                 if app.installer_type != InstallerType::Unknown {
                     return Pending::Resolved(app.installer_type);
                 }
-                if let Some(installer_type) = source_installer_type(app.source) {
+                if let Some(installer_type) = quirks::source_installer_type(app.source) {
                     return Pending::Resolved(installer_type);
                 }
-                let command = command_text(app);
-                if is_msi_text(&command) {
-                    return Pending::Resolved(InstallerType::Msi);
+                if app.source.is_windows_component() {
+                    return Pending::Resolved(InstallerType::Unknown);
+                }
+                let inferred = quirks::infer_installer_type(app);
+                if matches!(inferred, InstallerType::Msi | InstallerType::InnoSetup) {
+                    return Pending::Resolved(inferred);
                 }
                 let commands = self.commands(app);
                 let keys = commands
                     .iter()
                     .map(|command| normalize_path_key(&command.program))
                     .collect();
-                let signals = CommandSignals::build(app, &commands, command);
-                Pending::Inspect {
-                    commands,
-                    keys,
-                    signals,
-                }
+                Pending::Inspect { commands, keys }
             })
             .collect();
 
         let mut scan_paths: Vec<(String, PathBuf)> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
         for pending in &pending {
-            let Pending::Inspect {
-                commands,
-                keys,
-                signals,
-            } = pending
-            else {
+            let Pending::Inspect { commands, keys } = pending else {
                 continue;
             };
-            if signals.has_inno() {
-                continue;
-            }
             for (command, key) in commands.iter().zip(keys) {
                 if seen.insert(key.as_str()) {
                     scan_paths.push((key.clone(), command.program.clone()));
@@ -150,18 +113,14 @@ impl InstallerHeuristics {
             if app.installer_type == InstallerType::Unknown {
                 app.installer_type = match pending {
                     Pending::Resolved(installer_type) => installer_type,
-                    Pending::Inspect {
-                        commands,
-                        keys,
-                        signals,
-                    } => {
+                    Pending::Inspect { commands, keys } => {
                         let found = keys
                             .iter()
                             .filter_map(|key| markers.get(key))
                             .flatten()
                             .copied()
                             .collect::<Vec<_>>();
-                        let detected = classify(app, &signals, &commands, &found);
+                        let detected = quirks::infer_installer_type_with_markers(app, &found);
                         if app.quiet_uninstall_string.is_none() && commands.len() == 1 {
                             pre_parsed = commands.into_iter().next();
                         }
@@ -179,13 +138,15 @@ impl InstallerHeuristics {
         if app.installer_type != InstallerType::Unknown {
             return app.installer_type;
         }
-        if let Some(installer_type) = source_installer_type(app.source) {
+        if let Some(installer_type) = quirks::source_installer_type(app.source) {
             return installer_type;
+        }
+        if app.source.is_windows_component() {
+            return InstallerType::Unknown;
         }
         let commands = self.commands(app);
         let markers = self.pe_markers(&commands);
-        let signals = CommandSignals::build(app, &commands, command_text(app));
-        classify(app, &signals, &commands, &markers)
+        quirks::infer_installer_type_with_markers(app, &markers)
     }
 
     fn update_quiet(&self, app: &mut AppEntry) {
@@ -205,12 +166,8 @@ impl InstallerHeuristics {
             app.quiet_support = QuietSupport::Supported;
             return;
         }
-        if app.installer_type == InstallerType::Steam {
-            app.quiet_support = QuietSupport::Unsupported;
-            return;
-        }
 
-        let quiet = match app.installer_type {
+        let package_quiet = match app.installer_type {
             InstallerType::Winget => app
                 .id
                 .strip_prefix("winget:")
@@ -223,16 +180,28 @@ impl InstallerHeuristics {
                 .id
                 .strip_prefix("choco:")
                 .and_then(choco_uninstall_command),
-            InstallerType::AppX
-            | InstallerType::Steam
-            | InstallerType::Portable
-            | InstallerType::Unknown => None,
-            InstallerType::Msi
-            | InstallerType::InnoSetup
-            | InstallerType::Nsis
-            | InstallerType::InstallShield
-            | InstallerType::Squirrel
-            | InstallerType::Burn => {
+            _ => None,
+        };
+        if package_quiet.is_some() {
+            app.quiet_uninstall_string = package_quiet;
+            app.quiet_support = QuietSupport::Supported;
+            return;
+        }
+        if matches!(
+            app.installer_type,
+            InstallerType::Winget | InstallerType::Scoop | InstallerType::Chocolatey
+        ) {
+            return;
+        }
+
+        let Some(quirk) = quirks::resolve_quirk(app) else {
+            return;
+        };
+        match quirk.quiet_policy {
+            quirks::QuietPolicy::InteractiveOnly | quirks::QuietPolicy::KeepExisting => {
+                app.quiet_support = quirk.quiet_support;
+            }
+            _ => {
                 let parsed = match pre_parsed {
                     Some(parsed) => parsed,
                     None => {
@@ -242,49 +211,10 @@ impl InstallerHeuristics {
                         parse_command(raw, self.fs.as_ref())
                     }
                 };
-                match app.installer_type {
-                    InstallerType::Msi => synthesize_msi(&parsed),
-                    InstallerType::InnoSetup => append_arguments(
-                        &parsed,
-                        &["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"],
-                    ),
-                    InstallerType::Nsis => append_nsis_switch(&parsed),
-                    InstallerType::InstallShield => {
-                        app.quiet_support = QuietSupport::Uncertain;
-                        append_raw_arguments(&parsed, &["/s", "/v\"/qn /norestart\""])
-                    }
-                    InstallerType::Squirrel => {
-                        let mut spec = CommandSpec::from_parsed(&parsed);
-                        if !spec
-                            .arguments
-                            .iter()
-                            .any(|argument| argument.as_str() == "--uninstall")
-                        {
-                            spec.arguments
-                                .push(CommandArgument::Quoted("--uninstall".to_string()));
-                        }
-                        if !spec
-                            .arguments
-                            .iter()
-                            .any(|argument| argument.as_str() == "-s")
-                        {
-                            spec.arguments
-                                .push(CommandArgument::Quoted("-s".to_string()));
-                        }
-                        Some(spec.command_line())
-                    }
-                    InstallerType::Burn => {
-                        append_arguments(&parsed, &["/uninstall", "/quiet", "/norestart"])
-                    }
-                    _ => None,
+                if let Some(quiet) = quirk.synthesize_quiet(&parsed) {
+                    app.quiet_uninstall_string = Some(quiet);
+                    app.quiet_support = quirk.quiet_support;
                 }
-            }
-        };
-
-        if let Some(quiet) = quiet {
-            app.quiet_uninstall_string = Some(quiet);
-            if app.quiet_support != QuietSupport::Uncertain {
-                app.quiet_support = QuietSupport::Supported;
             }
         }
     }
@@ -326,91 +256,6 @@ impl InstallerHeuristics {
     }
 }
 
-fn source_installer_type(source: AppSource) -> Option<InstallerType> {
-    match source {
-        AppSource::AppX => Some(InstallerType::AppX),
-        AppSource::Steam => Some(InstallerType::Steam),
-        AppSource::Scoop => Some(InstallerType::Scoop),
-        AppSource::Chocolatey => Some(InstallerType::Chocolatey),
-        AppSource::Winget => Some(InstallerType::Winget),
-        AppSource::Msi => Some(InstallerType::Msi),
-        AppSource::Epic
-        | AppSource::Gog
-        | AppSource::Ea
-        | AppSource::Ubisoft
-        | AppSource::WindowsFeature
-        | AppSource::WindowsUpdate
-        | AppSource::Registry
-        | AppSource::Orphaned => None,
-    }
-}
-
-fn command_text(app: &AppEntry) -> String {
-    app.uninstall_string
-        .iter()
-        .chain(app.quiet_uninstall_string.iter())
-        .map(|value| value.to_ascii_lowercase())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn is_msi_text(text: &str) -> bool {
-    text.contains("msiexec") || text.contains("windowsinstaller") || contains_msi_guid(text)
-}
-
-fn program_file_name(commands: &[ParsedCommand]) -> String {
-    commands
-        .iter()
-        .filter_map(|command| command.program.file_name())
-        .map(|name| name.to_string_lossy().to_ascii_lowercase())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn classify(
-    app: &AppEntry,
-    signals: &CommandSignals,
-    commands: &[ParsedCommand],
-    markers: &[&'static str],
-) -> InstallerType {
-    if signals.has_msi() {
-        return InstallerType::Msi;
-    }
-    if signals.has_inno() || markers.contains(&"Inno Setup") {
-        return InstallerType::InnoSetup;
-    }
-    if signals.file_name == "uninstall.exe"
-        || signals.file_name == "uninst.exe"
-        || markers.contains(&"NullsoftInst")
-    {
-        return InstallerType::Nsis;
-    }
-    let program_text = commands
-        .iter()
-        .map(|command| command.program.to_string_lossy().to_ascii_lowercase())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if (signals.file_name == "update.exe" && signals.command.contains("--uninstall"))
-        || program_text.contains("squirrel")
-        || markers.contains(&"Squirrel")
-        || markers.contains(&"Velopack")
-    {
-        return InstallerType::Squirrel;
-    }
-    let publisher_text = app.publisher.as_deref().unwrap_or("").to_ascii_lowercase();
-    if publisher_text.contains("installshield")
-        || program_text.contains("installshield")
-        || markers.contains(&"InstallShield")
-        || markers.contains(&"ISSetup")
-    {
-        return InstallerType::InstallShield;
-    }
-    if markers.contains(&"WixBundle") || markers.contains(&"Burn") {
-        return InstallerType::Burn;
-    }
-    InstallerType::Unknown
-}
-
 fn contains_ascii(haystack: &[u8], needle: &str) -> bool {
     haystack
         .windows(needle.len())
@@ -427,106 +272,10 @@ fn contains_utf16le(haystack: &[u8], needle: &str) -> bool {
         .any(|window| window == encoded)
 }
 
-fn contains_msi_guid(text: &str) -> bool {
-    let mut index = 0;
-    while let Some(offset) = text[index..].find('{') {
-        let start = index + offset;
-        if let Some(end) = text[start..].find('}') {
-            let candidate = &text[start + 1..start + end];
-            if candidate.len() == 36
-                && candidate
-                    .chars()
-                    .all(|character| character.is_ascii_hexdigit() || character == '-')
-            {
-                return true;
-            }
-            index = start + end + 1;
-        } else {
-            break;
-        }
-    }
-    false
-}
-
-fn is_inno_uninstaller(file_name: &str) -> bool {
-    let Some(rest) = file_name.strip_prefix("unins") else {
-        return false;
-    };
-    let Some(digits) = rest.strip_suffix(".exe") else {
-        return false;
-    };
-    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
-}
-
-fn append_arguments(parsed: &ParsedCommand, arguments: &[&str]) -> Option<String> {
-    let mut spec = CommandSpec::from_parsed(parsed);
-    for argument in arguments {
-        spec.arguments
-            .push(CommandArgument::Quoted((*argument).to_string()));
-    }
-    Some(spec.command_line())
-}
-
-fn append_raw_arguments(parsed: &ParsedCommand, arguments: &[&str]) -> Option<String> {
-    let mut spec = CommandSpec::from_parsed(parsed);
-    for argument in arguments {
-        spec.arguments
-            .push(CommandArgument::Raw((*argument).to_string()));
-    }
-    Some(spec.command_line())
-}
-
-fn append_nsis_switch(parsed: &ParsedCommand) -> Option<String> {
-    let mut spec = CommandSpec::from_parsed(parsed);
-    if spec
-        .arguments
-        .iter()
-        .any(|argument| argument.as_str().eq_ignore_ascii_case("/S"))
-    {
-        return Some(spec.command_line());
-    }
-    let switch = CommandArgument::Quoted("/S".to_string());
-    if matches!(spec.arguments.last(), Some(CommandArgument::Raw(value)) if value.starts_with("_?="))
-    {
-        let last = spec.arguments.len() - 1;
-        spec.arguments.insert(last, switch);
-    } else {
-        spec.arguments.push(switch);
-    }
-    Some(spec.command_line())
-}
-
-fn synthesize_msi(parsed: &ParsedCommand) -> Option<String> {
-    if let Some(code) = extract_guid(&parsed.arguments.join(" ")) {
-        return Some(format!("msiexec.exe /x {code} /qn /norestart"));
-    }
-    append_arguments(parsed, &["/qn", "/norestart"])
-}
-
-fn extract_guid(text: &str) -> Option<String> {
-    let mut index = 0;
-    while let Some(offset) = text[index..].find('{') {
-        let start = index + offset;
-        let Some(end) = text[start..].find('}') else {
-            break;
-        };
-        let candidate = &text[start..=start + end];
-        let inner = &candidate[1..candidate.len() - 1];
-        if inner.len() == 36
-            && inner
-                .chars()
-                .all(|character| character.is_ascii_hexdigit() || character == '-')
-        {
-            return Some(candidate.to_string());
-        }
-        index = start + end + 1;
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::AppSource;
     use crate::test_support::InMemoryFileSystem;
 
     fn app(id: &str, source: AppSource, uninstall: &str) -> AppEntry {
@@ -646,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn winget_and_chocolatey_synthesize_commands() {
+    fn package_managers_synthesize_their_dedicated_commands() {
         let h = InstallerHeuristics::new(Arc::new(InMemoryFileSystem::new()));
         let mut winget = AppEntry::new("winget:Git.Git", "Git", AppSource::Winget);
         winget.uninstall_string = Some("winget uninstall Git.Git".into());
@@ -662,6 +411,14 @@ mod tests {
         assert_eq!(
             choco.quiet_uninstall_string.as_deref(),
             Some(r#"choco uninstall "git" -y --no-progress"#)
+        );
+
+        let mut scoop = AppEntry::new("scoop:demo", "Demo", AppSource::Scoop);
+        scoop.uninstall_string = Some("scoop uninstall demo".into());
+        h.apply(&mut scoop);
+        assert_eq!(
+            scoop.quiet_uninstall_string.as_deref(),
+            Some(r#"scoop uninstall "demo""#)
         );
     }
 
@@ -738,12 +495,86 @@ mod tests {
     }
 
     #[test]
-    fn extract_guid_scans_past_non_guid_braces() {
-        let text = r#"setup.exe --note "{not-a-guid}" /X{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}"#;
-        assert_eq!(
-            extract_guid(text).as_deref(),
-            Some("{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}")
+    fn chromium_uses_quirk_quiet_synthesis_and_keeps_existing_flags() {
+        let h = InstallerHeuristics::new(Arc::new(
+            InMemoryFileSystem::new().with_file(r"C:\Chrome\setup.exe", b"MZ".to_vec()),
+        ));
+        let mut entry = app(
+            "reg:chrome",
+            AppSource::Registry,
+            r#""C:\Chrome\setup.exe" --uninstall --channel=stable"#,
         );
-        assert_eq!(extract_guid(r#"setup.exe "{not-a-guid}""#), None);
+        h.apply(&mut entry);
+        assert_eq!(entry.installer_type, InstallerType::Unknown);
+        assert_eq!(
+            entry.quiet_uninstall_string.as_deref(),
+            Some(r"C:\Chrome\setup.exe --uninstall --channel=stable --force-uninstall")
+        );
+        assert_eq!(entry.quiet_support, QuietSupport::Supported);
+    }
+
+    #[test]
+    fn squirrel_update_exe_gets_silent_uninstall_flag() {
+        let h = InstallerHeuristics::new(Arc::new(InMemoryFileSystem::new().with_file(
+            r"C:\Users\me\AppData\Local\Discord\Update.exe",
+            b"MZ".to_vec(),
+        )));
+        let mut entry = app(
+            "reg:discord",
+            AppSource::Registry,
+            r#""C:\Users\me\AppData\Local\Discord\Update.exe" --uninstall"#,
+        );
+        h.apply(&mut entry);
+        assert_eq!(entry.installer_type, InstallerType::Squirrel);
+        assert_eq!(
+            entry.quiet_uninstall_string.as_deref(),
+            Some(r"C:\Users\me\AppData\Local\Discord\Update.exe --uninstall -s")
+        );
+    }
+
+    #[test]
+    fn all_launcher_games_stay_interactive_under_the_quirk_table() {
+        let h = InstallerHeuristics::new(Arc::new(InMemoryFileSystem::new()));
+        for source in [
+            AppSource::Steam,
+            AppSource::Epic,
+            AppSource::Gog,
+            AppSource::Ea,
+            AppSource::Ubisoft,
+        ] {
+            let mut game = AppEntry::new("game:1", "Game", source);
+            game.uninstall_string = Some(r#"C:\Games\Game\unins000.exe"#.into());
+            h.apply(&mut game);
+            assert_eq!(game.quiet_support, QuietSupport::Unsupported, "{source:?}");
+            assert!(game.quiet_uninstall_string.is_none(), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn windows_components_and_package_managers_keep_their_dedicated_commands() {
+        let h = InstallerHeuristics::new(Arc::new(InMemoryFileSystem::new()));
+        for (source, quiet) in [
+            (
+                AppSource::WindowsFeature,
+                r"C:\Windows\System32\dism.exe /Online /Disable-Feature /FeatureName:Demo /NoRestart",
+            ),
+            (
+                AppSource::WindowsUpdate,
+                r"C:\Windows\System32\wusa.exe /uninstall /kb:1234567 /quiet /norestart",
+            ),
+        ] {
+            let mut component = AppEntry::new("component:1", "Component", source);
+            component.uninstall_string = Some(r"C:\Windows\System32\tool.exe /remove".into());
+            component.quiet_uninstall_string = Some(quiet.into());
+            h.apply(&mut component);
+            assert_eq!(component.quiet_uninstall_string.as_deref(), Some(quiet));
+            assert_eq!(component.quiet_support, QuietSupport::Supported);
+            assert_eq!(component.installer_type, InstallerType::Unknown);
+        }
+
+        let mut appx = AppEntry::new("appx:1", "App", AppSource::AppX);
+        h.apply(&mut appx);
+        assert_eq!(appx.quiet_support, QuietSupport::Supported);
+        assert!(appx.quiet_uninstall_string.is_none());
     }
 }

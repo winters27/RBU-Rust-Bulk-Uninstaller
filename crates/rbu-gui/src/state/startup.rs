@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rbu_core::util::InstallOwnerIndex;
-use rbu_core::{StartupEntry, StartupListing, StartupScope, StartupSource};
+use rbu_core::{StartupEntry, StartupScope, StartupSource};
 
 use crate::state::sort::SortDirection;
 use crate::state::table_nav::{range_bounds, RangeSelection};
@@ -80,6 +80,26 @@ fn startup_source_bit(source: StartupSource) -> u8 {
 /// `Some(false)` for Disabled; `warnings_only` narrows to entries whose local
 /// startup target is missing; `scope` narrows to one startup scope; `sources`
 /// is a bitmask where zero means every source is included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupFilterChip {
+    Enabled(bool),
+    Warnings,
+    Scope(StartupScope),
+    Source(StartupSource),
+}
+
+impl StartupFilterChip {
+    pub fn label(self) -> String {
+        match self {
+            Self::Enabled(true) => "Enabled".to_owned(),
+            Self::Enabled(false) => "Disabled".to_owned(),
+            Self::Warnings => "Warnings".to_owned(),
+            Self::Scope(scope) => format!("Scope: {}", scope_label(scope)),
+            Self::Source(source) => format!("Source: {}", source_label(source)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StartupFilters {
     pub enabled: Option<bool>,
@@ -89,12 +109,43 @@ pub struct StartupFilters {
 }
 
 impl StartupFilters {
+    pub fn active_chips(self) -> Vec<StartupFilterChip> {
+        let mut chips = Vec::new();
+        if let Some(enabled) = self.enabled {
+            chips.push(StartupFilterChip::Enabled(enabled));
+        }
+        if self.warnings_only {
+            chips.push(StartupFilterChip::Warnings);
+        }
+        if let Some(scope) = self.scope {
+            chips.push(StartupFilterChip::Scope(scope));
+        }
+        for source in STARTUP_SOURCES {
+            if self.sources & startup_source_bit(source) != 0 {
+                chips.push(StartupFilterChip::Source(source));
+            }
+        }
+        chips
+    }
+
+    pub fn clear_chip(&mut self, chip: StartupFilterChip) {
+        match chip {
+            StartupFilterChip::Enabled(enabled) if self.enabled == Some(enabled) => {
+                self.enabled = None
+            }
+            StartupFilterChip::Enabled(_) => {}
+            StartupFilterChip::Warnings => self.warnings_only = false,
+            StartupFilterChip::Scope(scope) if self.scope == Some(scope) => self.scope = None,
+            StartupFilterChip::Scope(_) => {}
+            StartupFilterChip::Source(source) => {
+                self.sources &= !startup_source_bit(source);
+            }
+        }
+    }
+
     /// Active chips, for the "Clear filters" affordance.
     pub fn active_count(self) -> usize {
-        usize::from(self.enabled.is_some())
-            + usize::from(self.warnings_only)
-            + usize::from(self.scope.is_some())
-            + usize::from(self.sources != 0)
+        self.active_chips().len()
     }
 
     pub fn matches(self, entry: &StartupEntry) -> bool {
@@ -208,6 +259,11 @@ fn matches_search(entry: &StartupEntry, terms: &[String]) -> bool {
     )
     .to_lowercase();
     terms.iter().all(|term| haystack.contains(term))
+}
+
+/// Whether one Startup row satisfies the current search box.
+pub(crate) fn matches_search_query(entry: &StartupEntry, query: &str) -> bool {
+    matches_search(entry, &search_terms(query))
 }
 
 /// A Startup entry is flagged when its command names a filesystem target that
@@ -332,48 +388,196 @@ pub enum StartupPresence {
     Enabled(usize),
 }
 
-/// App id -> aggregated startup presence, rendered by the table's Boot column.
-pub type StartupPresenceIndex = BTreeMap<String, StartupPresence>;
+/// One Startup row linked to an installed app, with its display metadata
+/// preformatted for the Applications table and Inspector paint loops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupLinkSummary {
+    pub entry_id: String,
+    pub name: String,
+    pub source: StartupSource,
+    pub scope: StartupScope,
+    pub enabled: bool,
+    /// `Source · Scope`, preformatted for compact Inspector rows.
+    pub meta: String,
+    /// Preformatted Inspector hover text.
+    pub tooltip: String,
+}
+
+/// Reverse edge of the unified link relation: which app owns a Startup row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupEntryOwner {
+    pub app_id: String,
+    pub app_name: String,
+}
+
+/// All Startup links for one app, including the precomputed Boot pill label and
+/// tooltip. Built only when the catalog or Startup listing changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppStartupLinks {
+    pub entries: Vec<StartupLinkSummary>,
+    pub presence: StartupPresence,
+    pub pill_label: String,
+    pub tooltip: String,
+}
+
+impl AppStartupLinks {
+    /// Primary target for a table Boot-pill click: first enabled entry, else
+    /// the first linked entry. Listing order is preserved, so this is stable.
+    pub fn primary_entry_id(&self) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| entry.enabled)
+            .or_else(|| self.entries.first())
+            .map(|entry| entry.entry_id.as_str())
+    }
+
+    fn finish(&mut self) {
+        let enabled = self.entries.iter().filter(|entry| entry.enabled).count();
+        self.presence = if enabled > 0 {
+            StartupPresence::Enabled(enabled)
+        } else {
+            StartupPresence::Disabled
+        };
+        let total = self.entries.len();
+        let suffix = if total > 1 {
+            format!(" ({total})")
+        } else {
+            String::new()
+        };
+        self.pill_label = if enabled > 0 {
+            format!("On{suffix}")
+        } else {
+            format!("Off{suffix}")
+        };
+        let mut tooltip = String::new();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if index > 0 {
+                tooltip.push('\n');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(
+                tooltip,
+                "{} — {} · {} · {}",
+                entry.name,
+                source_label(entry.source),
+                scope_label(entry.scope),
+                if entry.enabled { "Enabled" } else { "Disabled" }
+            );
+        }
+        tooltip.push_str("\nClick to open in Startup Manager");
+        self.tooltip = tooltip;
+    }
+}
+
+/// Unified Startup ↔ App relation. Both directions are materialized from the
+/// same resolved edges, so an app links back to every Startup row that links to
+/// it and no asymmetric match can be painted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartupLinkIndex {
+    by_app: BTreeMap<String, AppStartupLinks>,
+    by_entry: BTreeMap<String, StartupEntryOwner>,
+}
+
+impl StartupLinkIndex {
+    /// Resolve every Startup command to its owning installed app once. Path
+    /// parsing happens only here, never inside a table paint loop.
+    pub fn build(entries: &[StartupEntry], owners: &InstallOwnerIndex) -> Self {
+        let mut seen = BTreeSet::new();
+        let mut resolved: Vec<(&StartupEntry, &str, &str)> = Vec::new();
+        for entry in entries {
+            if !seen.insert(entry.id.as_str()) {
+                continue;
+            }
+            let Some((app_id, app_name)) = entry.owner(owners) else {
+                continue;
+            };
+            resolved.push((entry, app_id, app_name));
+        }
+
+        let mut app_names: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut by_app: BTreeMap<String, AppStartupLinks> = BTreeMap::new();
+        for (entry, app_id, app_name) in &resolved {
+            app_names.entry(*app_id).or_insert(*app_name);
+            by_app
+                .entry((*app_id).to_owned())
+                .or_default()
+                .entries
+                .push(StartupLinkSummary {
+                    entry_id: entry.id.clone(),
+                    name: entry.name.clone(),
+                    source: entry.source,
+                    scope: entry.scope,
+                    enabled: entry.enabled,
+                    meta: format!(
+                        "{} · {}",
+                        source_label(entry.source),
+                        scope_label(entry.scope)
+                    ),
+                    tooltip: format!(
+                        "{} — {} · {} · {} · open in Startup Manager",
+                        entry.name,
+                        source_label(entry.source),
+                        scope_label(entry.scope),
+                        if entry.enabled { "Enabled" } else { "Disabled" }
+                    ),
+                });
+        }
+
+        let mut by_entry = BTreeMap::new();
+        for (app_id, links) in &mut by_app {
+            links.finish();
+            let app_name = app_names.get(app_id.as_str()).copied().unwrap_or("");
+            for entry in &links.entries {
+                by_entry.insert(
+                    entry.entry_id.clone(),
+                    StartupEntryOwner {
+                        app_id: app_id.clone(),
+                        app_name: app_name.to_owned(),
+                    },
+                );
+            }
+        }
+        Self { by_app, by_entry }
+    }
+
+    /// Startup links for one app, or `None` when the app has no owned entries.
+    pub fn app_links(&self, app_id: &str) -> Option<&AppStartupLinks> {
+        self.by_app.get(app_id)
+    }
+
+    /// Reverse lookup for a Startup row: `(app_id, app_name)`.
+    pub fn owner_for_entry(&self, entry_id: &str) -> Option<(&str, &str)> {
+        self.by_entry
+            .get(entry_id)
+            .map(|owner| (owner.app_id.as_str(), owner.app_name.as_str()))
+    }
+
+    pub fn presence(&self, app_id: &str) -> StartupPresence {
+        self.by_app
+            .get(app_id)
+            .map_or(StartupPresence::None, |links| links.presence)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_entry.is_empty()
+    }
+
+    /// Every `(app_id, links)` pair for tests and diagnostics.
+    pub fn iter_apps(&self) -> impl Iterator<Item = (&str, &AppStartupLinks)> {
+        self.by_app
+            .iter()
+            .map(|(app_id, links)| (app_id.as_str(), links))
+    }
+
+    /// Every `(entry_id, owner)` pair for tests and diagnostics.
+    pub fn iter_entries(&self) -> impl Iterator<Item = (&str, &StartupEntryOwner)> {
+        self.by_entry
+            .iter()
+            .map(|(entry_id, owner)| (entry_id.as_str(), owner))
+    }
+}
 
 /// Resolve the installed app that owns the executable a startup command runs.
-/// Thin wrapper so the table and the presence index share one linking rule.
-pub fn owner_app_id<'a>(owners: &'a InstallOwnerIndex, entry: &StartupEntry) -> Option<&'a str> {
-    entry.owner(owners).map(|(app_id, _)| app_id)
-}
-
-/// Aggregate startup entries into one presence value per owning app.
-pub fn presence_for_entries(
-    entries: &[StartupEntry],
-    owners: &InstallOwnerIndex,
-) -> StartupPresenceIndex {
-    let mut presence = StartupPresenceIndex::new();
-    for entry in entries {
-        let Some(app_id) = owner_app_id(owners, entry) else {
-            continue;
-        };
-        let slot = presence
-            .entry(app_id.to_owned())
-            .or_insert(StartupPresence::None);
-        match (*slot, entry.enabled) {
-            (StartupPresence::Enabled(count), true) => {
-                *slot = StartupPresence::Enabled(count.saturating_add(1));
-            }
-            (_, true) => *slot = StartupPresence::Enabled(1),
-            (StartupPresence::None, false) => *slot = StartupPresence::Disabled,
-            _ => {}
-        }
-    }
-    presence
-}
-
-/// [`presence_for_entries`] over a full startup listing.
-pub fn presence_by_app(
-    listing: &StartupListing,
-    owners: &InstallOwnerIndex,
-) -> StartupPresenceIndex {
-    presence_for_entries(&listing.entries, owners)
-}
-
 /// Multi-select over the Startup table's visible rows.
 ///
 /// The anchor is the fixed end of a `Shift+Click` range and mirrors the
@@ -605,9 +809,9 @@ impl StartupView {
 #[cfg(test)]
 mod tests {
     use super::{
-        plan_bulk, presence_by_app, presence_for_entries, retain_present_delete_targets,
-        sort_indices, source_label, view_indices, BulkAction, StartupFilters, StartupPresence,
-        StartupSelection, StartupSort, StartupSortColumn, StartupView,
+        plan_bulk, retain_present_delete_targets, sort_indices, source_label, view_indices,
+        BulkAction, StartupFilters, StartupLinkIndex, StartupPresence, StartupSelection,
+        StartupSort, StartupSortColumn, StartupView,
     };
     use crate::state::sort::SortDirection;
     use crate::state::table_nav::RangeSelection;
@@ -1181,19 +1385,19 @@ mod tests {
     }
 
     #[test]
-    fn presence_aggregates_enabled_and_disabled_entries_per_owner() {
+    fn unified_index_keeps_both_directions_strictly_symmetric() {
         let entries = vec![
             entry(
-                "Acme disabled",
+                "Acme disabled first",
                 r#""C:\Program Files\Acme\acme.exe" --tray"#,
                 StartupSource::Run,
                 StartupScope::User,
                 false,
             ),
             entry(
-                "Acme enabled",
-                r"C:\Program Files\Acme\updater.exe /background",
-                StartupSource::StartupFolder,
+                "Acme enabled second",
+                r"C:\Program Files\Acme\one.exe",
+                StartupSource::Run,
                 StartupScope::User,
                 true,
             ),
@@ -1212,18 +1416,63 @@ mod tests {
                 true,
             ),
         ];
-        let presence = presence_for_entries(&entries, &owners());
+        let links = StartupLinkIndex::build(&entries, &owners());
+        let acme = links
+            .app_links("app-acme")
+            .expect("Acme has linked startup entries");
         assert_eq!(
-            presence.get("app-acme"),
-            Some(&StartupPresence::Enabled(1)),
+            acme.presence,
+            StartupPresence::Enabled(1),
             "one enabled entry is counted alongside the disabled sibling"
         );
-        assert_eq!(presence.get("app-other"), Some(&StartupPresence::Disabled));
-        assert_eq!(presence.len(), 2, "unlinked entries add no app presence");
+        assert_eq!(acme.entries.len(), 2);
+        assert_eq!(acme.pill_label, "On (2)");
+        assert_eq!(
+            acme.primary_entry_id(),
+            Some(entries[1].id.as_str()),
+            "a mixed list jumps to its first enabled row, not simply the first row"
+        );
+        assert!(acme
+            .tooltip
+            .contains("Acme disabled first — Run · User · Disabled"));
+        assert!(acme
+            .tooltip
+            .contains("Acme enabled second — Run · User · Enabled"));
+        assert!(acme.tooltip.ends_with("Click to open in Startup Manager"));
+        let other = links.app_links("app-other").expect("Other is all-disabled");
+        assert_eq!(other.presence, StartupPresence::Disabled);
+        assert_eq!(other.pill_label, "Off");
+        assert_eq!(other.primary_entry_id(), Some(entries[2].id.as_str()));
+        assert!(links.app_links("app-unmatched").is_none());
+        assert_eq!(links.presence("app-unmatched"), StartupPresence::None);
+        assert!(
+            links.owner_for_entry(&entries[3].id).is_none(),
+            "unowned Startup entries add no reverse link"
+        );
+        let mut forward: Vec<(String, String)> = links
+            .iter_apps()
+            .flat_map(|(app_id, app_links)| {
+                app_links
+                    .entries
+                    .iter()
+                    .map(move |entry| (app_id.to_owned(), entry.entry_id.clone()))
+            })
+            .collect();
+        forward.sort();
+        let mut reverse: Vec<(String, String)> = links
+            .iter_entries()
+            .map(|(entry_id, owner)| (owner.app_id.clone(), entry_id.to_owned()))
+            .collect();
+        reverse.sort();
+        assert_eq!(
+            forward, reverse,
+            "every app -> entry edge must have the exact same entry -> app edge"
+        );
+        assert_eq!(forward.len(), 3);
     }
 
     #[test]
-    fn presence_counts_every_enabled_entry_for_one_owner() {
+    fn unified_index_counts_every_enabled_entry_and_all_disabled_multi() {
         let entries = vec![
             entry(
                 "Acme one",
@@ -1246,13 +1495,37 @@ mod tests {
                 StartupScope::Machine,
                 false,
             ),
+            entry(
+                "Acme four",
+                r#"C:\Program Files\Acme\helper.exe"#,
+                StartupSource::Run,
+                StartupScope::User,
+                false,
+            ),
         ];
-        let presence = presence_for_entries(&entries, &owners());
-        assert_eq!(presence.get("app-acme"), Some(&StartupPresence::Enabled(2)));
+        let links = StartupLinkIndex::build(&entries, &owners());
+        let acme = links
+            .app_links("app-acme")
+            .expect("all entries resolve to Acme");
+        assert_eq!(acme.presence, StartupPresence::Enabled(2));
+        assert_eq!(acme.pill_label, "On (4)");
+        let all_disabled: Vec<StartupEntry> = entries
+            .iter()
+            .cloned()
+            .map(|mut entry| {
+                entry.enabled = false;
+                entry
+            })
+            .collect();
+        let links = StartupLinkIndex::build(&all_disabled, &owners());
+        let acme = links.app_links("app-acme").expect("still linked");
+        assert_eq!(acme.presence, StartupPresence::Disabled);
+        assert_eq!(acme.pill_label, "Off (4)");
+        assert_eq!(acme.primary_entry_id(), Some(all_disabled[0].id.as_str()));
     }
 
     #[test]
-    fn presence_by_app_reads_listings_and_missing_owners_report_none() {
+    fn unified_index_resolves_reverse_owner_and_reports_unmatched_none() {
         let listing = StartupListing {
             entries: vec![entry(
                 "Acme",
@@ -1264,22 +1537,23 @@ mod tests {
             failures: Vec::new(),
         };
         let owners = owners();
+        let links = StartupLinkIndex::build(&listing.entries, &owners);
+        assert_eq!(links.presence("app-acme"), StartupPresence::Disabled);
         assert_eq!(
-            presence_by_app(&listing, &owners).get("app-acme"),
-            Some(&StartupPresence::Disabled)
+            links.owner_for_entry(&listing.entries[0].id),
+            Some(("app-acme", "Acme"))
         );
+        assert_eq!(links.presence("app-gone"), StartupPresence::None);
         assert_eq!(StartupPresence::default(), StartupPresence::None);
         assert_eq!(
-            super::owner_app_id(
-                &owners,
-                &entry(
-                    "Unknown",
-                    "not a command",
-                    StartupSource::Run,
-                    StartupScope::User,
-                    true
-                )
-            ),
+            entry(
+                "Unknown",
+                "not a command",
+                StartupSource::Run,
+                StartupScope::User,
+                true
+            )
+            .owner(&owners),
             None
         );
     }

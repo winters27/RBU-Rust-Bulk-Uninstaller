@@ -3,9 +3,9 @@ use std::path::PathBuf;
 
 use rbu_core::util::{normalize_path_key, path_is_within};
 use rbu_core::{
-    AppEntry, AppSource, CleanupStatus, ConfidenceLevel, InstallerType, JunkCandidate, JunkFailure,
-    JunkKind, LockingProcess, QueueEvent, QueueItemStatus, QueueResult, QueueSummary, RegistryHive,
-    StartupScope, SystemPaths, UninstallOptions,
+    AppEntry, CleanupStatus, ConfidenceLevel, JunkCandidate, JunkFailure, JunkKind, LockingProcess,
+    QueueEvent, QueueItemStatus, QueueResult, QueueSummary, RegistryHive, StartupScope,
+    SystemPaths, UninstallOptions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -496,19 +496,12 @@ impl WizardState {
             })
     }
 
-    /// End process targets only an app whose native process is actually active.
+    /// Terminate Hung targets any app with an active operation, including
+    /// Force hooks/removal and AppX removal.
     pub fn can_terminate_app(&self, app_id: &str) -> bool {
         self.queue_running
-            && !self.is_force()
             && self.active_running_apps.contains_key(app_id)
             && !self.terminate_requested.contains(app_id)
-            && self
-                .apps
-                .iter()
-                .find(|app| app.id == app_id)
-                .is_none_or(|app| {
-                    app.source != AppSource::AppX && app.installer_type != InstallerType::AppX
-                })
     }
 
     /// True while at least one running app can be terminated.
@@ -620,7 +613,7 @@ impl WizardState {
         self.log_copied_at = None;
         self.aborted = false;
         self.error = None;
-        self.queue_running = !self.is_force();
+        self.queue_running = true;
         self.did_execute_apps = true;
         self.active_running_apps.clear();
         self.retrying_apps.clear();
@@ -792,35 +785,36 @@ impl WizardState {
     pub fn on_leftover_scanning(&mut self) {
         if self.is_force() {
             self.step = WizardStep::Running;
-            self.total = self.apps.len();
-            self.finished = self.total;
-            // Force runs never execute the vendor uninstaller. Synthesizing
-            // the per-app success results here keeps the history/cleanup
-            // accounting honest: each app goes straight to leftover scanning.
-            self.results = self
-                .apps
-                .iter()
-                .map(|app| {
-                    if let Some(message) = self.force_hook_failures.get(&app.id) {
+            if self.results.is_empty() {
+                self.total = self.apps.len();
+                self.finished = self.total;
+                // Compatibility for the pre-queue Force flow: when no queue
+                // events populated results, synthesize them for the scan.
+                self.results = self
+                    .apps
+                    .iter()
+                    .map(|app| {
+                        if let Some(message) = self.force_hook_failures.get(&app.id) {
+                            let mut result = QueueResult::new(
+                                app.id.clone(),
+                                app.display_name.clone(),
+                                app.installer_type,
+                                QueueItemStatus::Failed,
+                            );
+                            result.message = Some(message.clone());
+                            return result;
+                        }
                         let mut result = QueueResult::new(
                             app.id.clone(),
                             app.display_name.clone(),
                             app.installer_type,
-                            QueueItemStatus::Failed,
+                            QueueItemStatus::Succeeded,
                         );
-                        result.message = Some(message.clone());
-                        return result;
-                    }
-                    let mut result = QueueResult::new(
-                        app.id.clone(),
-                        app.display_name.clone(),
-                        app.installer_type,
-                        QueueItemStatus::Succeeded,
-                    );
-                    result.message = Some("Force Uninstall: native uninstaller skipped".into());
-                    result
-                })
-                .collect();
+                        result.message = Some("Force Uninstall: native uninstaller skipped".into());
+                        result
+                    })
+                    .collect();
+            }
             self.log.push(format!(
                 "Force scanning leftovers for {} app(s)…",
                 self.apps.len()
@@ -864,7 +858,7 @@ impl WizardState {
     }
 
     pub fn on_leftovers(&mut self, leftovers: Vec<JunkCandidate>, failures: Vec<JunkFailure>) {
-        if self.is_force() || !self.has_failures() {
+        if !self.aborted && (self.is_force() || !self.has_failures()) {
             self.step = WizardStep::Leftovers;
         }
         self.leftover_scanning = false;
@@ -3316,7 +3310,7 @@ mod tests {
         assert_eq!(wizard.active_running_apps.len(), 3);
         assert!(wizard.can_terminate_app("alpha"));
         assert!(wizard.can_terminate_app("beta"));
-        assert!(!wizard.can_terminate_app("appx:foo"));
+        assert!(wizard.can_terminate_app("appx:foo"));
         wizard.note_terminate_requested("alpha");
         assert!(!wizard.can_terminate_app("alpha"));
         assert!(wizard.can_terminate_app("beta"));
@@ -3393,5 +3387,125 @@ mod tests {
             !wizard.can_retry_app("alpha"),
             "the UI must honor the 3-retry cap"
         );
+    }
+
+    #[test]
+    fn force_run_exposes_terminate_and_abort_stays_out_of_leftovers() {
+        let mut wizard = WizardState::default();
+        wizard.open_with_options(
+            vec![app("alpha"), app("beta")],
+            WizardOptions {
+                mode: UninstallMode::Force,
+                ..WizardOptions::default()
+            },
+        );
+        wizard.force_confirmed = true;
+        wizard.start();
+        assert!(wizard.queue_running);
+        wizard.apply_event(QueueEvent::Started {
+            total: 2,
+            dry_run: false,
+        });
+        wizard.apply_event(QueueEvent::AppStarted {
+            app_id: "alpha".into(),
+            display_name: "Alpha".into(),
+            attempt: 1,
+            command: "Force Uninstall".into(),
+        });
+        assert!(wizard.can_terminate_app("alpha"));
+        wizard.note_terminate_requested("alpha");
+        assert!(!wizard.can_terminate_app("alpha"));
+
+        let alpha_failed = QueueResult::new(
+            "alpha",
+            "Alpha",
+            InstallerType::Unknown,
+            QueueItemStatus::Failed,
+        );
+        wizard.apply_event(QueueEvent::AppFinished {
+            result: alpha_failed.clone(),
+        });
+        wizard.apply_event(QueueEvent::AppStarted {
+            app_id: "beta".into(),
+            display_name: "Beta".into(),
+            attempt: 1,
+            command: "Force Uninstall".into(),
+        });
+        assert!(wizard.can_terminate_app("beta"));
+
+        let beta_cancelled = QueueResult::new(
+            "beta",
+            "Beta",
+            InstallerType::Unknown,
+            QueueItemStatus::Cancelled,
+        );
+        wizard.apply_event(QueueEvent::Finished {
+            summary: QueueSummary {
+                results: vec![alpha_failed, beta_cancelled],
+                aborted: true,
+            },
+        });
+        assert!(wizard.aborted);
+        assert!(!wizard.queue_running);
+        assert!(!wizard.can_terminate_hung());
+        let registry = sample_candidate(
+            "reg",
+            JunkKind::UninstallRegistryKey,
+            ConfidenceLevel::Good,
+            false,
+        );
+        wizard.on_leftovers(vec![registry], Vec::new());
+        assert_ne!(
+            wizard.step,
+            WizardStep::Leftovers,
+            "an aborted Force run must not auto-advance into leftovers"
+        );
+    }
+
+    #[test]
+    fn appx_run_exposes_terminate_and_abort_stays_out_of_leftovers() {
+        let mut first = AppEntry::new("appx:one", "Store One", AppSource::AppX);
+        first.installer_type = InstallerType::AppX;
+        let mut second = AppEntry::new("appx:two", "Store Two", AppSource::AppX);
+        second.installer_type = InstallerType::AppX;
+        let mut wizard = WizardState::default();
+        wizard.open(vec![first, second]);
+        wizard.start();
+        wizard.apply_event(QueueEvent::Started {
+            total: 2,
+            dry_run: false,
+        });
+        wizard.apply_event(QueueEvent::AppStarted {
+            app_id: "appx:one".into(),
+            display_name: "Store One".into(),
+            attempt: 1,
+            command: "RemovePackageAsync(One)".into(),
+        });
+        assert!(wizard.can_terminate_app("appx:one"));
+        wizard.note_terminate_requested("appx:one");
+        assert!(!wizard.can_terminate_app("appx:one"));
+        let cancelled_one = QueueResult::new(
+            "appx:one",
+            "Store One",
+            InstallerType::AppX,
+            QueueItemStatus::Cancelled,
+        );
+        let cancelled_two = QueueResult::new(
+            "appx:two",
+            "Store Two",
+            InstallerType::AppX,
+            QueueItemStatus::Cancelled,
+        );
+        wizard.apply_event(QueueEvent::Finished {
+            summary: QueueSummary {
+                results: vec![cancelled_one, cancelled_two],
+                aborted: true,
+            },
+        });
+        assert!(wizard.aborted);
+        assert!(!wizard.queue_running);
+        assert!(!wizard.can_terminate_hung());
+        wizard.on_leftovers(Vec::new(), Vec::new());
+        assert_ne!(wizard.step, WizardStep::Leftovers);
     }
 }

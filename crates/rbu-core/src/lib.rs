@@ -25,6 +25,7 @@ pub mod ports;
 pub mod presets;
 pub mod program_files;
 pub mod providers;
+pub mod quirks;
 pub mod restore;
 pub mod runner;
 pub mod safety;
@@ -53,7 +54,7 @@ pub use export::{
     app_id_list, csv_bytes, installer_name, json_bytes, parse_app_id_list, source_name,
 };
 pub use footprint::{rbu_local_dir, CleanupMode, CleanupRoots, FootprintCategory, SelfCleanReport};
-pub use force::{force_eligibility, ForceIneligibility};
+pub use force::{force_eligibility, ForceDeps, ForceIneligibility, ForceOptions, ForceQueue};
 pub use heuristics::InstallerHeuristics;
 pub use hooks::{run_hook, validate_hook, HookConfig, HookOutcome, HookPhase};
 pub use junk::{
@@ -82,15 +83,20 @@ pub use program_files::{
     ProgramFilesCandidate, ProgramFilesDeletion, ProgramFilesFailure, ProgramFilesReport,
     ProgramFilesScanner,
 };
+pub use quirks::{
+    classify_exit, failure_message, infer_installer_type, quiet_command_base, resolve_quirk,
+    ExitCodePolicy, ExitDisposition, InstallerQuirkRule, ProcessBehavior, QuietPolicy, QuirkInfo,
+    INSTALLER_QUIRKS, QUIRK_RULES,
+};
 pub use restore::{
     restore_point_error, sanitize_restore_description, DEFAULT_RESTORE_DESCRIPTION,
     MAX_RESTORE_DESCRIPTION,
 };
 pub use runner::{
-    plan_queue_orders, AppxRemover, LockingProcess, ProcessControl, ProcessLauncher,
-    ProcessOutcome, QueueControl, QueueEvent, QueueEvents, QueueItemStatus, QueueResult,
-    QueueSummary, RunnerDeps, RunnerError, RunningProcess, Sleeper, SystemSleeper,
-    UninstallOptions, UninstallQueue,
+    plan_queue_orders, AppxRemover, CancelSignal, CancellationToken, LockingProcess,
+    ProcessControl, ProcessLauncher, ProcessOutcome, QueueControl, QueueEvent, QueueEvents,
+    QueueItemStatus, QueueResult, QueueSummary, RunnerDeps, RunnerError, RunningProcess, Sleeper,
+    SystemSleeper, UninstallOptions, UninstallQueue,
 };
 pub use safety::{
     CandidateRef, ConfidenceLevel, PathRole, RegistryRole, SafetyAssessment, SafetyEngine,

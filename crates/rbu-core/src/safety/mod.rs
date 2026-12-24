@@ -16,6 +16,21 @@ use crate::model::{AppEntry, AppSource};
 use crate::paths::SystemPaths;
 use crate::ports::{FileSystem, RegistryKey};
 
+fn normalized_path(fs: &dyn FileSystem, path: &Path) -> PathBuf {
+    let resolved = if fs.exists(path) {
+        fs.canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let text = resolved.to_string_lossy();
+    let stripped = crate::util::strip_win32_namespace(&text);
+    if stripped == text {
+        resolved
+    } else {
+        PathBuf::from(stripped)
+    }
+}
+
 /// Ordered from least to most trustworthy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -126,7 +141,7 @@ impl<'a> SafetyEngine<'a> {
     pub fn new(fs: &'a dyn FileSystem, paths: &'a SystemPaths, remaining: &'a [AppEntry]) -> Self {
         Self {
             fs,
-            protection: paths::PathProtection::new(paths),
+            protection: paths::PathProtection::new(fs, paths),
             shared: shared::RemainingIndex::new(remaining),
         }
     }
@@ -174,7 +189,15 @@ impl<'a> SafetyEngine<'a> {
         let _ = key;
 
         let _inspect_span = tracing::info_span!("directory_content_inspection").entered();
-        let mut assessment = score::score_path_with_key(app, &normalized, &key, role);
+        let install_key = if *role == PathRole::InstallDirectory {
+            app.install_location
+                .as_deref()
+                .map(|path| crate::util::normalize_path_key(&normalized_path(self.fs, path)))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut assessment = score::score_path_with_key(app, &normalized, &key, role, &install_key);
         let cap = if self.fs.is_dir(&normalized) {
             match score::inspect_directory_tree(self.fs, &normalized, role, preview) {
                 Ok(inspection) => {
@@ -242,7 +265,8 @@ impl<'a> SafetyEngine<'a> {
     ) -> SafetyAssessment {
         let app = AppEntry::new("", "", AppSource::Orphaned);
         let key = crate::util::normalize_path_key(normalized);
-        let mut assessment = score::score_path_with_key(&app, normalized, &key, &PathRole::Other);
+        let mut assessment =
+            score::score_path_with_key(&app, normalized, &key, &PathRole::Other, "");
         if let Some(reason) = inspection.block_reason() {
             return SafetyAssessment::blocked(reason);
         }
@@ -303,20 +327,7 @@ impl<'a> SafetyEngine<'a> {
     }
 
     pub(crate) fn normalize(&self, path: &Path) -> PathBuf {
-        let resolved = if self.fs.exists(path) {
-            self.fs
-                .canonicalize(path)
-                .unwrap_or_else(|_| path.to_path_buf())
-        } else {
-            path.to_path_buf()
-        };
-        let text = resolved.to_string_lossy();
-        let stripped = crate::util::strip_win32_namespace(&text);
-        if stripped == text {
-            resolved
-        } else {
-            PathBuf::from(stripped)
-        }
+        normalized_path(self.fs, path)
     }
 }
 
@@ -456,5 +467,48 @@ mod tests {
             RegistryRole::AppKey,
         );
         assert!(report.hard_blocked);
+    }
+
+    #[test]
+    fn short_path_install_location_is_very_good() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let canonical_root = temp.path();
+        let alias_root = canonical_root.join("RUNNER~1");
+        let paths = SystemPaths::for_test(canonical_root);
+        let install = paths.program_files.as_ref().unwrap().join("Demo");
+        let alias_install = alias_root.join(r"Program Files\Demo");
+        let fs = InMemoryFileSystem::new()
+            .with_canonical_alias(&alias_root, canonical_root)
+            .with_file(install.join("app.exe"), b"exe");
+        let mut entry = app("Demo");
+        entry.install_location = Some(alias_install.clone());
+
+        let report = engine(&fs, &paths, &[]).assess_path(
+            &entry,
+            &alias_install,
+            &PathRole::InstallDirectory,
+        );
+
+        assert_eq!(report.level, ConfidenceLevel::VeryGood, "{report:?}");
+    }
+
+    #[test]
+    fn short_path_protected_root_is_still_blocked() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let canonical_root = temp.path();
+        let alias_root = canonical_root.join("RUNNER~1");
+        let paths = SystemPaths::for_test(canonical_root);
+        let fs = InMemoryFileSystem::new()
+            .with_canonical_alias(&alias_root, canonical_root)
+            .with_file(
+                paths.program_files.as_ref().unwrap().join(r"Demo\app.exe"),
+                b"exe",
+            );
+        let candidate = alias_root.join("Program Files");
+
+        let report =
+            engine(&fs, &paths, &[]).assess_path(&app("Demo"), &candidate, &PathRole::Other);
+
+        assert!(report.hard_blocked, "{report:?}");
     }
 }

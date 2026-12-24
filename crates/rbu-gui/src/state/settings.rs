@@ -13,7 +13,7 @@ pub const STATE_VERSION: u32 = 1;
 
 /// Default and clamp bounds for the Phase 1 collapsible sidebar. The UI modules
 /// import these so persistence and layout never disagree.
-pub const SIDEBAR_WIDTH_DEFAULT: f32 = 240.0;
+pub const SIDEBAR_WIDTH_DEFAULT: f32 = 252.0;
 pub const SIDEBAR_WIDTH_MIN: f32 = 200.0;
 pub const SIDEBAR_WIDTH_MAX: f32 = 320.0;
 /// Default and clamp bounds for the docked right Inspector.

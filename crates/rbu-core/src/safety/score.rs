@@ -19,20 +19,18 @@ const USER_DATA_EXTENSIONS: &[&str] = &[
 ///
 /// `key` is the caller's [`normalize_path_key`] of `path`; passing it in avoids
 /// re-normalizing a candidate that the safety engine already keyed.
+/// `install_key` is the filesystem-normalized key of the removed app's install
+/// location, when scoring an install directory.
 pub fn score_path_with_key(
     app: &AppEntry,
     path: &Path,
     key: &str,
     role: &PathRole,
+    install_key: &str,
 ) -> SafetyAssessment {
     let (level, reason) = match role {
         PathRole::InstallDirectory => {
-            let install = app
-                .install_location
-                .as_deref()
-                .map(normalize_path_key)
-                .unwrap_or_default();
-            if !install.is_empty() && key == install.as_str() {
+            if !install_key.is_empty() && key == install_key {
                 (
                     ConfidenceLevel::VeryGood,
                     "exact install location of removed app",

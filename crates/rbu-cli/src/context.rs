@@ -89,25 +89,44 @@ impl Context {
     /// provider setup and the signature-cache read entirely.
     pub fn discovery(&self) -> &DiscoveryEngine {
         self.discovery.get_or_init(|| {
-            let verifier: Arc<dyn SignatureVerifier> = Arc::new(Win32SignatureVerifier::new());
-            let options = DiscoveryOptions {
+            self.build_discovery(DiscoveryOptions {
                 verify_signatures: self.verify_signatures,
                 ..DiscoveryOptions::default()
-            };
-            DiscoveryEngine::default_windows(
-                DiscoverySources {
-                    fs: self.fs.clone(),
-                    registry: self.registry.clone(),
-                    msi_products: Arc::new(Win32MsiProducts::new()),
-                    appx_packages: Arc::new(Win32AppxPackages::new()),
-                    optional_features: Arc::new(Win32OptionalFeatures::new()),
-                    windows_updates: Arc::new(Win32WindowsUpdates::new(self.registry.clone())),
-                    signature_verifier: verifier,
-                },
-                &self.paths,
-                options,
-            )
+            })
         })
+    }
+
+    /// Build a discovery engine with the optional Windows component providers
+    /// requested by the current command. Callers that do not opt in pay no WMI
+    /// or CBS enumeration cost.
+    pub fn discovery_with_options(
+        &self,
+        include_windows_features: bool,
+        include_windows_updates: bool,
+    ) -> DiscoveryEngine {
+        self.build_discovery(DiscoveryOptions {
+            verify_signatures: self.verify_signatures,
+            include_windows_features,
+            include_windows_updates,
+            ..DiscoveryOptions::default()
+        })
+    }
+
+    fn build_discovery(&self, options: DiscoveryOptions) -> DiscoveryEngine {
+        let verifier: Arc<dyn SignatureVerifier> = Arc::new(Win32SignatureVerifier::new());
+        DiscoveryEngine::default_windows(
+            DiscoverySources {
+                fs: self.fs.clone(),
+                registry: self.registry.clone(),
+                msi_products: Arc::new(Win32MsiProducts::new()),
+                appx_packages: Arc::new(Win32AppxPackages::new()),
+                optional_features: Arc::new(Win32OptionalFeatures::new()),
+                windows_updates: Arc::new(Win32WindowsUpdates::new(self.registry.clone())),
+                signature_verifier: verifier,
+            },
+            &self.paths,
+            options,
+        )
     }
 
     /// Whether the lazily built engine has been created.

@@ -5,7 +5,7 @@ use rbu_core::{AppEntry, AppSource, CertificateStatus, QuietSupport};
 use serde::{Deserialize, Serialize};
 
 use crate::state::search_query::PreparedSearchFields;
-use crate::state::startup::{StartupPresence, StartupPresenceIndex};
+use crate::state::startup::{StartupLinkIndex, StartupPresence};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,9 +79,9 @@ pub fn sort_indices(
     indices: &mut [usize],
     spec: &SortSpec,
     notes: &BTreeMap<String, String>,
-    startup_presence: &StartupPresenceIndex,
+    startup_links: &StartupLinkIndex,
 ) {
-    sort_indices_impl(apps, indices, spec, notes, startup_presence, None);
+    sort_indices_impl(apps, indices, spec, notes, startup_links, None);
 }
 
 pub(crate) fn sort_indices_prepared(
@@ -89,7 +89,7 @@ pub(crate) fn sort_indices_prepared(
     indices: &mut [usize],
     spec: &SortSpec,
     notes: &BTreeMap<String, String>,
-    startup_presence: &StartupPresenceIndex,
+    startup_links: &StartupLinkIndex,
     search_fields: &[PreparedSearchFields],
 ) {
     sort_indices_impl(
@@ -97,7 +97,7 @@ pub(crate) fn sort_indices_prepared(
         indices,
         spec,
         notes,
-        startup_presence,
+        startup_links,
         Some(search_fields),
     );
 }
@@ -107,7 +107,7 @@ fn sort_indices_impl(
     indices: &mut [usize],
     spec: &SortSpec,
     notes: &BTreeMap<String, String>,
-    startup_presence: &StartupPresenceIndex,
+    startup_links: &StartupLinkIndex,
     search_fields: Option<&[PreparedSearchFields]>,
 ) {
     if spec.key == SortKey::Name {
@@ -132,7 +132,7 @@ fn sort_indices_impl(
     indices.sort_by(|left, right| {
         let left = &apps[*left];
         let right = &apps[*right];
-        let ordering = compare(left, right, spec.key, notes, startup_presence);
+        let ordering = compare(left, right, spec.key, notes, startup_links);
         let ordering = if spec.ascending {
             ordering
         } else {
@@ -149,7 +149,7 @@ fn compare(
     right: &AppEntry,
     key: SortKey,
     notes: &BTreeMap<String, String>,
-    startup_presence: &StartupPresenceIndex,
+    startup_links: &StartupLinkIndex,
 ) -> Ordering {
     match key {
         SortKey::Name => rbu_core::util::cmp_ignore_case(&left.display_name, &right.display_name),
@@ -161,18 +161,8 @@ fn compare(
         SortKey::Certificate => certificate_rank(left.certificate_status)
             .cmp(&certificate_rank(right.certificate_status)),
         SortKey::Quiet => quiet_rank(left.quiet_support).cmp(&quiet_rank(right.quiet_support)),
-        SortKey::Boot => boot_rank(
-            startup_presence
-                .get(&left.id)
-                .copied()
-                .unwrap_or(StartupPresence::None),
-        )
-        .cmp(&boot_rank(
-            startup_presence
-                .get(&right.id)
-                .copied()
-                .unwrap_or(StartupPresence::None),
-        )),
+        SortKey::Boot => boot_rank(startup_links.presence(&left.id))
+            .cmp(&boot_rank(startup_links.presence(&right.id))),
         SortKey::Note => optional_text(note(left, notes), note(right, notes)),
     }
 }
@@ -253,8 +243,11 @@ pub fn source_label(source: AppSource) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{sort_indices, SortKey, SortSpec};
-    use rbu_core::{AppEntry, AppSource};
+    use crate::state::startup::StartupLinkIndex;
+    use rbu_core::util::InstallOwnerIndex;
+    use rbu_core::{AppEntry, AppSource, StartupEntry, StartupScope, StartupSource};
     use std::collections::BTreeMap;
+    use std::path::PathBuf;
 
     fn app(name: &str, size: Option<u64>) -> AppEntry {
         let mut app = AppEntry::new(name, name, AppSource::Registry);
@@ -271,7 +264,7 @@ mod tests {
             &mut indices,
             &SortSpec::default(),
             &BTreeMap::new(),
-            &BTreeMap::new(),
+            &StartupLinkIndex::default(),
         );
         assert_eq!(indices, vec![1, 0]);
     }
@@ -288,24 +281,46 @@ mod tests {
                 ascending: true,
             },
             &BTreeMap::new(),
-            &BTreeMap::new(),
+            &StartupLinkIndex::default(),
         );
         assert_eq!(indices, vec![1, 0]);
     }
 
     #[test]
     fn boot_sort_orders_enabled_then_disabled_then_none() {
-        use crate::state::startup::StartupPresence;
-
-        let apps = vec![
+        let mut apps = vec![
             AppEntry::new("none", "None", AppSource::Registry),
             AppEntry::new("disabled", "Disabled", AppSource::Registry),
             AppEntry::new("enabled", "Enabled", AppSource::Registry),
         ];
-        let presence = BTreeMap::from([
-            ("enabled".to_owned(), StartupPresence::Enabled(2)),
-            ("disabled".to_owned(), StartupPresence::Disabled),
-        ]);
+        for (index, app) in apps.iter_mut().enumerate() {
+            app.install_location = Some(PathBuf::from(format!(r"C:\Apps\boot{index}")));
+        }
+        let owners = InstallOwnerIndex::build(apps.iter().map(|app| {
+            (
+                app.id.clone(),
+                app.display_name.clone(),
+                app.install_location.clone(),
+            )
+        }));
+        let entry = |id: &str, app: &str, enabled: bool| {
+            StartupEntry::new(
+                id,
+                format!(r"C:\Apps\{app}\{id}.exe"),
+                StartupSource::Run,
+                StartupScope::User,
+                enabled,
+                "HKCU\\...\\Run",
+            )
+        };
+        let links = StartupLinkIndex::build(
+            &[
+                entry("e1", "boot2", true),
+                entry("e2", "boot2", true),
+                entry("e3", "boot1", false),
+            ],
+            &owners,
+        );
         let mut indices = vec![0, 1, 2];
         sort_indices(
             &apps,
@@ -315,7 +330,7 @@ mod tests {
                 ascending: true,
             },
             &BTreeMap::new(),
-            &presence,
+            &links,
         );
         assert_eq!(indices, vec![2, 1, 0]);
         sort_indices(
@@ -326,7 +341,7 @@ mod tests {
                 ascending: false,
             },
             &BTreeMap::new(),
-            &presence,
+            &links,
         );
         assert_eq!(indices, vec![0, 1, 2]);
     }

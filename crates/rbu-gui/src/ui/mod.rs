@@ -1,4 +1,5 @@
 pub mod chrome;
+pub mod column_resize;
 pub mod dead_registry;
 pub mod export;
 pub mod history;
@@ -182,6 +183,7 @@ pub fn badge(ui: &mut Ui, text: &str, tone: Tone, tooltip: &str) -> Response {
         },
         Sense::hover(),
         tooltip,
+        false,
     )
 }
 
@@ -213,7 +215,20 @@ pub fn table_pill_colored(
     colors: theme::PillColors,
     tooltip: &str,
 ) -> Response {
-    painted_pill(ui, text, colors, Sense::hover(), tooltip)
+    painted_pill(ui, text, colors, Sense::hover(), tooltip, false)
+}
+
+/// Clickable table pill for navigation links such as the Boot column.
+pub fn table_pill_button(
+    ui: &mut Ui,
+    text: &str,
+    colors: theme::PillColors,
+    tooltip: &str,
+) -> Response {
+    let response = painted_pill(ui, text, colors, Sense::click(), tooltip, false);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, text));
+    focus_ring(ui, &response, PILL_RADIUS);
+    response
 }
 
 /// Clickable pill using the same geometry and token triplet as [`table_pill`].
@@ -224,7 +239,7 @@ pub fn pill_button(
     selected: bool,
     tooltip: &str,
 ) -> Response {
-    let response = painted_pill(ui, text, colors, Sense::click(), tooltip);
+    let response = painted_pill(ui, text, colors, Sense::click(), tooltip, selected);
     response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, selected, text));
     focus_ring(ui, &response, PILL_RADIUS);
     response
@@ -240,13 +255,15 @@ fn painted_pill(
     colors: theme::PillColors,
     sense: Sense,
     tooltip: &str,
+    show_check: bool,
 ) -> Response {
     let galley = ui.painter().layout_no_wrap(
         text.to_owned(),
         FontId::new(11.0, theme::semibold_family()),
         colors.text,
     );
-    let width = (galley.size().x + 2.0 * PILL_PADDING_X).ceil();
+    let check_width = if show_check { 11.0 } else { 0.0 };
+    let width = (galley.size().x + 2.0 * PILL_PADDING_X + check_width).ceil();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, PILL_HEIGHT), sense);
     let radius = CornerRadius::same(PILL_RADIUS);
     ui.painter().rect_filled(rect, radius, colors.fill);
@@ -256,9 +273,19 @@ fn painted_pill(
         Stroke::new(1.0, colors.border),
         StrokeKind::Inside,
     );
+    let content_width = check_width + galley.size().x;
+    let content_left = rect.center().x - content_width / 2.0;
+    if show_check {
+        paint_check(
+            ui,
+            pos2(content_left + 4.0, rect.center().y),
+            colors.text,
+            1.4,
+        );
+    }
     ui.painter().galley(
         pos2(
-            rect.center().x - galley.size().x / 2.0,
+            content_left + check_width,
             rect.center().y - galley.size().y / 2.0,
         ),
         galley,
@@ -569,7 +596,11 @@ pub fn neutral_toggle_chip(ui: &mut Ui, active: bool, text: &str, tooltip: &str)
 pub fn chip_toned(ui: &mut Ui, active: bool, tone: Tone, text: &str, tooltip: &str) -> Response {
     let tokens = *theme::tokens(ui);
     let colors = if active {
-        let (fill, border, text) = pill_colors(&tokens, tone);
+        let (fill, border, text) = if tone == Tone::Neutral {
+            (tokens.accent_soft, tokens.accent_border, tokens.accent_text)
+        } else {
+            pill_colors(&tokens, tone)
+        };
         theme::PillColors { fill, border, text }
     } else {
         theme::PillColors {
@@ -583,6 +614,64 @@ pub fn chip_toned(ui: &mut Ui, active: bool, tone: Tone, text: &str, tooltip: &s
 
 pub fn chip(ui: &mut Ui, selected: bool, text: &str, tooltip: &str) -> Response {
     chip_toned(ui, selected, Tone::Accent, text, tooltip)
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterBarOutput {
+    pub dismissed: Option<usize>,
+    pub clear_all: bool,
+}
+
+/// Pinned, dismissible summary of every active filter. Rendered above the
+/// table so it stays visible when the sidebar is collapsed or scrolled away.
+pub fn active_filter_bar(ui: &mut Ui, labels: &[String]) -> FilterBarOutput {
+    if labels.is_empty() {
+        return FilterBarOutput::default();
+    }
+    let tokens = *theme::tokens(ui);
+    let mut output = FilterBarOutput::default();
+    egui::Frame::new()
+        .fill(tokens.surface_subtle)
+        .stroke(Stroke::new(1.0, tokens.border))
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.label(
+                    RichText::new("Active filters")
+                        .size(11.0)
+                        .strong()
+                        .color(tokens.text_muted),
+                );
+                let colors = theme::PillColors {
+                    fill: tokens.accent_soft,
+                    border: tokens.accent_border,
+                    text: tokens.accent_text,
+                };
+                for (index, label) in labels.iter().enumerate() {
+                    if pill_button(
+                        ui,
+                        &format!("{label}  ×"),
+                        colors,
+                        false,
+                        &format!("Remove filter: {label}"),
+                    )
+                    .clicked()
+                    {
+                        output.dismissed = Some(index);
+                    }
+                }
+                if ghost_button(ui, "Clear all")
+                    .on_hover_text("Clear every active filter")
+                    .clicked()
+                {
+                    output.clear_all = true;
+                }
+            });
+        });
+    output
 }
 
 /// Sunken two-segment track; returns the option the user picked this frame.
@@ -1429,6 +1518,82 @@ mod tests {
                     .any(|width| *width >= 1.5),
                 "{theme:?}: focused checkbox must paint the shared 1.5px focus ring"
             );
+        }
+    }
+
+    #[test]
+    fn selected_filter_chips_paint_a_check_indicator_in_both_themes() {
+        for theme in THEMES {
+            let dark = theme == crate::state::settings::ThemeSetting::Dark;
+            let tokens = theme::tokens_for(dark);
+            let shapes = paint(320.0, 80.0, theme, |ui| {
+                let _ = chip_toned(ui, true, Tone::Warning, "Unsigned", "tip");
+            });
+            let check_strokes = shapes
+                .iter()
+                .filter(|clipped| {
+                    matches!(
+                        &clipped.shape,
+                        egui::Shape::LineSegment { stroke, .. }
+                            if stroke.color == tokens.badge_unsigned_fg
+                                && (stroke.width - 1.4).abs() < 0.01
+                    )
+                })
+                .count();
+            assert!(
+                check_strokes >= 2,
+                "{theme:?}: active filter chip must paint the vector check indicator"
+            );
+        }
+    }
+
+    #[test]
+    fn active_filter_bar_paints_without_clipping_in_both_themes_at_both_viewports() {
+        let labels: Vec<String> = [
+            "Drive: C:\\",
+            "Source: Registry",
+            "Unsigned",
+            "Invalid uninstallers",
+            "Windows features",
+            "Tag: Safe",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        for theme in THEMES {
+            for (width, height) in [(1280.0, 800.0), (960.0, 600.0)] {
+                let shapes = paint(width, height, theme, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            let output = active_filter_bar(ui, &labels);
+                            assert_eq!(output, FilterBarOutput::default());
+                        });
+                });
+                let painted = crate::test_support::texts(&shapes);
+                for label in &labels {
+                    assert!(
+                        painted
+                            .iter()
+                            .any(|(text, _)| text.starts_with(label.as_str())),
+                        "{theme:?} {width}x{height}: missing chip {label:?}"
+                    );
+                }
+                for clipped in &shapes {
+                    let egui::Shape::Text(text) = &clipped.shape else {
+                        continue;
+                    };
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    assert!(
+                        rect.left() >= clipped.clip_rect.left() - 0.5
+                            && rect.right() <= clipped.clip_rect.right() + 0.5
+                            && rect.top() >= clipped.clip_rect.top() - 0.5
+                            && rect.bottom() <= clipped.clip_rect.bottom() + 0.5,
+                        "{theme:?} {width}x{height}: active filter bar clipped {:?}",
+                        text.galley.text()
+                    );
+                }
+            }
         }
     }
 }

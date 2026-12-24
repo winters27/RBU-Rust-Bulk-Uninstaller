@@ -15,10 +15,8 @@ pub(super) fn header(
     all_selected: bool,
     some_selected: bool,
     actions: &mut Vec<RowAction>,
-    widths: &mut Vec<f32>,
 ) -> (f32, egui::Response) {
     header.col(|ui| {
-        widths.push(ui.max_rect().width());
         pad_checkbox(ui);
         let response = fluent_checkbox(
             ui,
@@ -38,12 +36,9 @@ pub(super) fn header(
             });
         }
     });
-    header.col(|ui| {
-        widths.push(ui.max_rect().width());
-    });
+    header.col(|_ui| {});
     sortable_header(
         header,
-        widths,
         "Name",
         SortKey::Name,
         sorted,
@@ -54,7 +49,6 @@ pub(super) fn header(
     if columns.publisher {
         sortable_header(
             header,
-            widths,
             "Publisher",
             SortKey::Publisher,
             sorted,
@@ -66,7 +60,6 @@ pub(super) fn header(
     if columns.version {
         sortable_header(
             header,
-            widths,
             "Version",
             SortKey::Version,
             sorted,
@@ -77,7 +70,6 @@ pub(super) fn header(
     }
     sortable_header(
         header,
-        widths,
         "Size",
         SortKey::Size,
         sorted,
@@ -88,7 +80,6 @@ pub(super) fn header(
     if columns.install_date {
         sortable_header(
             header,
-            widths,
             "Install date",
             SortKey::InstallDate,
             sorted,
@@ -100,7 +91,6 @@ pub(super) fn header(
     if columns.source {
         sortable_header(
             header,
-            widths,
             "Source",
             SortKey::Source,
             sorted,
@@ -112,7 +102,6 @@ pub(super) fn header(
     if columns.certificate {
         sortable_header(
             header,
-            widths,
             "Certificate",
             SortKey::Certificate,
             sorted,
@@ -124,7 +113,6 @@ pub(super) fn header(
     if columns.quiet {
         sortable_header(
             header,
-            widths,
             "Quiet",
             SortKey::Quiet,
             sorted,
@@ -136,7 +124,6 @@ pub(super) fn header(
     if columns.boot {
         sortable_header(
             header,
-            widths,
             "Boot",
             SortKey::Boot,
             sorted,
@@ -152,7 +139,6 @@ pub(super) fn header(
 #[allow(clippy::too_many_arguments)]
 fn sortable_header(
     header: &mut egui_extras::TableRow<'_, '_>,
-    widths: &mut Vec<f32>,
     text: &str,
     key: SortKey,
     current: SortKey,
@@ -161,7 +147,6 @@ fn sortable_header(
     actions: &mut Vec<RowAction>,
 ) {
     header.col(|ui| {
-        widths.push(ui.max_rect().width());
         let tokens = theme::tokens(ui);
         let sort_label = text.to_owned();
         let active = current == key;

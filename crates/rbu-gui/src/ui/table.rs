@@ -16,6 +16,7 @@ use crate::state::view_model::{
     architecture_label, installer_label, quiet_label, registry_path, AppListModel,
 };
 use crate::theme;
+use crate::ui::column_resize::{self, ColumnSpec};
 use crate::ui::{app_icon, fluent_checkbox, sort_chevron, table_pill, Tone};
 use crate::worker::icons::{IconCache, IconRequest};
 
@@ -29,6 +30,8 @@ pub enum RowAction {
     DeselectVisible,
     Focus(String),
     ClearFocus,
+    /// Jump from the Boot pill or Applications Inspector to one Startup entry.
+    OpenStartupEntry(String),
     /// Quick tag from the row context menu: replace this app's local tags.
     SetTags {
         id: String,
@@ -125,6 +128,41 @@ fn header_selection_state(model: &AppListModel) -> (bool, bool) {
     model.selection_state_in(model.filtered_indices.iter().copied())
 }
 
+/// Auto-hide the next optional column when user-dragged widths leave no room.
+/// Overrides stay stored, so widening the window brings the column back at the
+/// width the user chose.
+fn drop_lowest_priority(columns: &mut TableColumns) -> bool {
+    if columns.version {
+        columns.version = false;
+        return true;
+    }
+    if columns.quiet {
+        columns.quiet = false;
+        return true;
+    }
+    if columns.source {
+        columns.source = false;
+        return true;
+    }
+    if columns.install_date {
+        columns.install_date = false;
+        return true;
+    }
+    if columns.publisher {
+        columns.publisher = false;
+        return true;
+    }
+    if columns.certificate {
+        columns.certificate = false;
+        return true;
+    }
+    if columns.boot {
+        columns.boot = false;
+        return true;
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
@@ -165,19 +203,10 @@ pub fn show(
 
         let table_rect = ui.max_rect();
         let available = ui.available_width();
-        let source_min =
-            if model.filters.show_windows_features || model.filters.show_windows_updates {
-                WINDOWS_SOURCE_MIN
-            } else {
-                SOURCE_MIN
-            };
-        let columns = visible_columns(available, column_visibility, inspector_open, source_min);
-        let widths = column_widths(available);
+        let layout_width = (available - ui.spacing().scroll.allocated_width()).max(0.0);
+        let mut columns = visible_columns(layout_width, column_visibility, inspector_open);
+        let widths = column_widths(layout_width);
         let ctx = ui.ctx().clone();
-        let width_state_id = egui::Id::new(("apps-table-column-widths", columns.mask()));
-        let last_widths: Vec<f32> = ui
-            .data(|data| data.get_temp::<Vec<f32>>(width_state_id))
-            .unwrap_or_default();
         // Group header rows and leaf app rows share the virtualized table index
         // space. Production passes the revision-keyed cache; standalone callers
         // may fall back to flattening here.
@@ -194,37 +223,87 @@ pub fn show(
                 &computed
             }
         };
-        let mut mins = vec![CHECKBOX_WIDTH, ICON_WIDTH, NAME_MIN];
-        if columns.publisher {
-            mins.push(PUBLISHER_MIN);
-        }
-        if columns.version {
-            mins.push(VERSION_MIN);
-        }
-        mins.push(SIZE_MIN);
-        if columns.install_date {
-            mins.push(INSTALL_DATE_MIN);
-        }
-        if columns.source {
-            mins.push(source_min);
-        }
-        if columns.certificate {
-            mins.push(CERTIFICATE_MIN);
-        }
-        if columns.quiet {
-            mins.push(QUIET_MIN);
-        }
-        if columns.boot {
-            mins.push(BOOT_WIDTH);
-        }
-        let caps = column_caps(
-            available - ui.spacing().scroll.allocated_width(),
-            &last_widths,
-            &mins,
-            2,
-        );
-        let mut painted_widths = Vec::with_capacity(mins.len());
-        let mut column_index = 3;
+        let specs_for = |columns: TableColumns| {
+            let mut specs = vec![
+                ColumnSpec::fixed("select", CHECKBOX_WIDTH),
+                ColumnSpec::fixed("icon", ICON_WIDTH),
+                ColumnSpec::flexible("name", NAME_MIN),
+            ];
+            if columns.publisher {
+                specs.push(ColumnSpec::resizable(
+                    "publisher",
+                    PUBLISHER_MIN,
+                    widths.publisher,
+                    PUBLISHER_MAX,
+                ));
+            }
+            if columns.version {
+                specs.push(ColumnSpec::resizable(
+                    "version",
+                    VERSION_MIN,
+                    widths.version,
+                    VERSION_MAX,
+                ));
+            }
+            specs.push(ColumnSpec::resizable(
+                "size",
+                SIZE_MIN,
+                widths.size,
+                SIZE_MAX,
+            ));
+            if columns.install_date {
+                specs.push(ColumnSpec::resizable(
+                    "install_date",
+                    INSTALL_DATE_MIN,
+                    widths.install_date,
+                    INSTALL_DATE_MAX,
+                ));
+            }
+            if columns.source {
+                specs.push(ColumnSpec::resizable(
+                    "source",
+                    SOURCE_MIN,
+                    widths.source,
+                    SOURCE_MAX,
+                ));
+            }
+            if columns.certificate {
+                specs.push(ColumnSpec::resizable(
+                    "certificate",
+                    CERTIFICATE_MIN,
+                    widths.certificate,
+                    CERTIFICATE_MAX,
+                ));
+            }
+            if columns.quiet {
+                specs.push(ColumnSpec::resizable(
+                    "quiet",
+                    QUIET_MIN,
+                    widths.quiet,
+                    QUIET_MAX,
+                ));
+            }
+            if columns.boot {
+                specs.push(ColumnSpec::resizable(
+                    "boot",
+                    BOOT_MIN,
+                    widths.boot,
+                    BOOT_MAX,
+                ));
+            }
+            specs
+        };
+        let (specs, resolved) = loop {
+            let specs = specs_for(columns);
+            let resolved =
+                column_resize::layout(ui, "applications", &specs, layout_width, COLUMN_GAP);
+            let total: f32 =
+                resolved.iter().sum::<f32>() + COLUMN_GAP * resolved.len().saturating_sub(1) as f32;
+            if total <= layout_width + 0.5 || !drop_lowest_priority(&mut columns) {
+                break (specs, resolved);
+            }
+        };
+        let mut resolved_index = 3;
 
         // Header band: inside the card stroke, so only the top corners round.
         let band =
@@ -254,90 +333,41 @@ pub fn show(
         let mut builder = TableBuilder::new(ui)
             .id_salt(("apps-table", columns.mask()))
             .striped(false)
-            .resizable(true)
+            .resizable(false)
             .auto_shrink([false, false])
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
             .column(Column::exact(CHECKBOX_WIDTH))
             .column(Column::exact(ICON_WIDTH))
-            // Name takes the leftover width, so it stays responsive instead of
-            // freezing its previous frame width when the window or Inspector
-            // changes. The user-resizable columns keep their own widths.
-            .column(
-                Column::remainder()
-                    .at_least(NAME_MIN)
-                    .clip(true)
-                    .resizable(false),
-            );
+            .column(Column::exact(resolved[2]).clip(true));
         if columns.publisher {
-            builder = builder.column(
-                Column::initial(widths.publisher)
-                    .at_least(PUBLISHER_MIN)
-                    .at_most(caps[column_index])
-                    .clip(true),
-            );
-            column_index += 1;
+            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
+            resolved_index += 1;
         }
         if columns.version {
-            builder = builder.column(
-                Column::initial(widths.version)
-                    .at_least(VERSION_MIN)
-                    .at_most(caps[column_index])
-                    .clip(true),
-            );
-            column_index += 1;
+            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
+            resolved_index += 1;
         }
-        builder = builder.column(
-            Column::initial(SIZE_INITIAL)
-                .at_least(SIZE_MIN)
-                .at_most(caps[column_index])
-                .clip(true),
-        );
-        column_index += 1;
+        builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
+        resolved_index += 1;
         if columns.install_date {
-            builder = builder.column(
-                Column::initial(INSTALL_DATE_INITIAL)
-                    .at_least(INSTALL_DATE_MIN)
-                    .at_most(caps[column_index])
-                    .clip(true),
-            );
-            column_index += 1;
+            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
+            resolved_index += 1;
         }
         if columns.source {
-            builder = builder.column(
-                Column::initial(widths.source.max(source_min))
-                    .at_least(source_min)
-                    .at_most(caps[column_index])
-                    .clip(true),
-            );
-            column_index += 1;
+            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
+            resolved_index += 1;
         }
         if columns.certificate {
-            builder = builder.column(
-                Column::initial(CERTIFICATE_INITIAL)
-                    .at_least(CERTIFICATE_MIN)
-                    .at_most(caps[column_index])
-                    .clip(true),
-            );
-            column_index += 1;
+            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
+            resolved_index += 1;
         }
         if columns.quiet {
-            builder = builder.column(
-                Column::initial(QUIET_INITIAL)
-                    .at_least(QUIET_MIN)
-                    .at_most(caps[column_index])
-                    .clip(true),
-            );
-            column_index += 1;
+            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
+            resolved_index += 1;
         }
         if columns.boot {
-            builder = builder.column(
-                Column::initial(BOOT_WIDTH)
-                    .at_least(BOOT_WIDTH)
-                    .at_most(caps[column_index])
-                    .clip(true)
-                    .resizable(false),
-            );
+            builder = builder.column(Column::exact(resolved[resolved_index]).clip(true));
         }
         let table = builder;
         let scroll_row = scroll_to.and_then(|scroll| {
@@ -369,13 +399,9 @@ pub fn show(
                     all_selected,
                     some_selected,
                     actions,
-                    &mut painted_widths,
                 );
                 header_bottom = Some(bottom);
                 header_response = Some(response);
-                ctx.data_mut(|data| {
-                    data.insert_temp(width_state_id, std::mem::take(&mut painted_widths));
-                });
             })
             .body(|body| {
                 let heights = flat.iter().map(|row| match row {
@@ -465,57 +491,18 @@ pub fn show(
                 tokens.border,
             );
         }
+        column_resize::dividers(
+            ui,
+            "applications",
+            table_rect,
+            &specs,
+            &resolved,
+            COLUMN_GAP,
+        );
         if hover_sync.table != previous_table_hover {
             ui.ctx().request_repaint();
         }
     });
-}
-
-/// Per-column upper bounds that keep the adjustable columns inside the table
-/// while leaving Name its minimum. The most recent painted widths stand in for
-/// the widths the table owns internally.
-fn column_caps(available: f32, last: &[f32], mins: &[f32], remainder: usize) -> Vec<f32> {
-    let count = mins.len();
-    let mut caps = vec![f32::INFINITY; count];
-    if last.len() != count || count == 0 || remainder >= count {
-        return caps;
-    }
-    let gaps = COLUMN_GAP * count.saturating_sub(1) as f32;
-    let target_fixed = available - gaps - mins[remainder];
-    let fixed_sum: f32 = last
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| *index != remainder)
-        .map(|(_, width)| *width)
-        .sum();
-    if fixed_sum <= target_fixed {
-        for (index, cap) in caps.iter_mut().enumerate() {
-            if index != remainder {
-                *cap = (target_fixed - (fixed_sum - last[index])).max(mins[index]);
-            }
-        }
-        return caps;
-    }
-
-    // The table shrank. Give back the overflow from the adjustable columns in
-    // proportion to the slack each one had, instead of resetting the layout.
-    let excess = fixed_sum - target_fixed;
-    let total_slack: f32 = (0..count)
-        .filter(|index| *index != remainder)
-        .map(|index| (last[index] - mins[index]).max(0.0))
-        .sum();
-    let ratio = if total_slack > 0.0 {
-        (excess / total_slack).min(1.0)
-    } else {
-        1.0
-    };
-    for (index, cap) in caps.iter_mut().enumerate() {
-        if index != remainder {
-            let slack = (last[index] - mins[index]).max(0.0);
-            *cap = (last[index] - slack * ratio).max(mins[index]);
-        }
-    }
-    caps
 }
 
 #[cfg(test)]
@@ -569,6 +556,45 @@ mod tests {
                         false,
                         default_options(&mut hover),
                         &mut actions,
+                    );
+                });
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_apps_frame(
+        ctx: &egui::Context,
+        model: &AppListModel,
+        icons: &mut IconCache,
+        requests: &std::sync::mpsc::Sender<IconRequest>,
+        actions: &mut Vec<RowAction>,
+        width: f32,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 700.0),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    let mut hover = HoverSync::default();
+                    show(
+                        ui,
+                        model,
+                        icons,
+                        requests,
+                        None,
+                        false,
+                        default_options(&mut hover),
+                        actions,
                     );
                 });
         })
@@ -943,59 +969,117 @@ mod tests {
     #[test]
     fn boot_column_renders_enabled_disabled_and_none_states_at_minimum_viewport() {
         use crate::state::settings::ThemeSetting;
-        use crate::state::startup::StartupPresence;
+        use crate::state::startup::StartupLinkIndex;
         use crate::test_support::{texts, THEMES};
-        use std::collections::BTreeMap;
+        use std::path::PathBuf;
 
         for theme_setting in THEMES {
             let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
             let mut model = AppListModel::default();
-            model.set_apps(vec![
+            let mut apps = vec![
                 AppEntry::new("enabled", "Enabled App", AppSource::Registry),
                 AppEntry::new("disabled", "Disabled App", AppSource::Msi),
                 AppEntry::new("none", "No Startup App", AppSource::Registry),
-            ]);
-            model.set_startup_presence(BTreeMap::from([
-                ("enabled".to_owned(), StartupPresence::Enabled(2)),
-                ("disabled".to_owned(), StartupPresence::Disabled),
-            ]));
+            ];
+            for app in &mut apps {
+                app.install_location = Some(PathBuf::from(format!(r"C:\Apps\{}", app.id)));
+            }
+            model.set_apps(apps);
+            let entries = vec![
+                rbu_core::StartupEntry::new(
+                    "Enabled One",
+                    r"C:\Apps\enabled\one.exe",
+                    rbu_core::StartupSource::Run,
+                    rbu_core::StartupScope::User,
+                    true,
+                    "run:enabled-one",
+                ),
+                rbu_core::StartupEntry::new(
+                    "Enabled Two",
+                    r"C:\Apps\enabled\two.exe",
+                    rbu_core::StartupSource::Run,
+                    rbu_core::StartupScope::User,
+                    true,
+                    "run:enabled-two",
+                ),
+                rbu_core::StartupEntry::new(
+                    "Disabled One",
+                    r"C:\Apps\disabled\one.exe",
+                    rbu_core::StartupSource::Run,
+                    rbu_core::StartupScope::User,
+                    false,
+                    "run:disabled-one",
+                ),
+            ];
+            model.set_startup_links(StartupLinkIndex::build(&entries, model.install_owners()));
             let shapes = paint_apps_table(theme_setting, &model);
-            let path_count = |color: Color32| {
-                shapes
+            let mut origins = Vec::new();
+            for (label, pill_colors) in [
+                ("On (2)", tokens.boot_enabled),
+                ("Off", tokens.boot_disabled),
+                ("None", tokens.boot_none),
+            ] {
+                let pill = shapes
                     .iter()
-                    .filter(|clipped| match &clipped.shape {
-                        egui::Shape::Path(path) => {
-                            path.stroke.width > 0.0
-                                && matches!(
-                                    path.stroke.color,
-                                    egui::epaint::ColorMode::Solid(stroke) if stroke == color
-                                )
+                    .find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            Some((text_rect(text), clipped.clip_rect, text_run_color(text)))
                         }
-                        _ => false,
+                        _ => None,
                     })
-                    .count()
-            };
-            assert_eq!(
-                path_count(tokens.boot_enabled),
-                2,
-                "{theme_setting:?}: enabled app needs the two-stroke green power icon"
-            );
-            assert_eq!(
-                path_count(tokens.boot_disabled),
-                2,
-                "{theme_setting:?}: disabled app needs the two-stroke red power icon"
-            );
+                    .unwrap_or_else(|| panic!("{theme_setting:?}: Boot pill {label:?} missing"));
+                assert_eq!(
+                    pill.2, pill_colors.text,
+                    "{theme_setting:?}: {label} pill text colour"
+                );
+                assert!(
+                    pill.0.left() >= pill.1.left() - 0.5
+                        && pill.0.right() <= pill.1.right() + 0.5
+                        && pill.0.top() >= pill.1.top() - 0.5
+                        && pill.0.bottom() <= pill.1.bottom() + 0.5,
+                    "{theme_setting:?}: Boot pill {label} clipped: {:?} in {:?}",
+                    pill.0,
+                    pill.1
+                );
+                let pill_rect = shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.fill == pill_colors.fill
+                                && rect.stroke.width == 0.0
+                                && rect.corner_radius.nw == 9
+                                && (rect.rect.height() - 20.0).abs() < 0.01
+                                && rect.rect.contains(pill.0.center()) =>
+                        {
+                            Some(rect.rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{theme_setting:?}: {label} pill rect missing"));
+                assert!(
+                    pill.1.right() - pill_rect.right() >= 2.0,
+                    "{theme_setting:?}: {label} pill hugs the column edge: {pill_rect:?} in {:?}",
+                    pill.1
+                );
+                origins.push((label, pill_rect.left()));
+            }
+            for (label, left) in &origins {
+                assert!(
+                    (*left - origins[0].1).abs() <= 0.5,
+                    "{theme_setting:?}: {label} Boot pill drifted from the shared left origin: {origins:?}"
+                );
+            }
             let painted = texts(&shapes);
             let boot_left = painted
                 .iter()
                 .find(|(text, _)| text == "Boot")
                 .map(|(_, rect)| rect.left())
                 .expect("Boot header painted");
-            let dashes: Vec<_> = shapes
+            let none_pills: Vec<_> = shapes
                 .iter()
                 .filter_map(|clipped| match &clipped.shape {
                     egui::Shape::Text(text)
-                        if text.galley.text() == "—"
+                        if text.galley.text() == "None"
                             && text_rect(text).center().x >= boot_left - 1.0 =>
                     {
                         Some((text_rect(text), clipped.clip_rect, text_run_color(text)))
@@ -1004,22 +1088,218 @@ mod tests {
                 })
                 .collect();
             assert_eq!(
-                dashes.len(),
+                none_pills.len(),
                 1,
-                "{theme_setting:?}: only the unlinked app shows the muted dash"
+                "{theme_setting:?}: only the unlinked app shows the neutral None pill"
             );
-            let (dash, dash_clip, dash_color) = dashes[0];
+            let (none, none_clip, none_color) = none_pills[0];
             assert_eq!(
-                dash_color, tokens.text_faint,
-                "{theme_setting:?}: unlinked dash must stay muted"
+                none_color, tokens.boot_none.text,
+                "{theme_setting:?}: unlinked None pill must stay subtle"
             );
             assert!(
-                dash.left() >= dash_clip.left() - 0.5
-                    && dash.right() <= dash_clip.right() + 0.5
-                    && dash.top() >= dash_clip.top() - 0.5
-                    && dash.bottom() <= dash_clip.bottom() + 0.5,
-                "{theme_setting:?}: unlinked dash clipped: {dash:?} in {dash_clip:?}"
+                none.left() >= none_clip.left() - 0.5
+                    && none.right() <= none_clip.right() + 0.5
+                    && none.top() >= none_clip.top() - 0.5
+                    && none.bottom() <= none_clip.bottom() + 0.5,
+                "{theme_setting:?}: unlinked None pill clipped: {none:?} in {none_clip:?}"
             );
+        }
+    }
+
+    #[test]
+    fn boot_pill_click_emits_open_startup_entry_for_primary_enabled_row() {
+        use crate::state::settings::ThemeSetting;
+        use crate::state::startup::StartupLinkIndex;
+        use crate::test_support::texts;
+        use crate::worker::icons::{IconCache, IconRequest};
+        use rbu_core::{StartupEntry, StartupScope, StartupSource};
+        use std::path::PathBuf;
+        use std::sync::mpsc;
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        let mut model = AppListModel::default();
+        let mut alpha = AppEntry::new("alpha", "Alpha", AppSource::Registry);
+        alpha.install_location = Some(PathBuf::from(r"C:\Apps\alpha"));
+        model.set_apps(vec![alpha, AppEntry::new("beta", "Beta", AppSource::Msi)]);
+        let disabled = StartupEntry::new(
+            "Alpha Disabled",
+            r"C:\Apps\alpha\off.exe",
+            StartupSource::Run,
+            StartupScope::User,
+            false,
+            "run:alpha-off",
+        );
+        let enabled = StartupEntry::new(
+            "Alpha Enabled",
+            r"C:\Apps\alpha\on.exe",
+            StartupSource::Run,
+            StartupScope::User,
+            true,
+            "run:alpha-on",
+        );
+        model.set_startup_links(StartupLinkIndex::build(
+            &[disabled, enabled.clone()],
+            model.install_owners(),
+        ));
+        let mut icons = IconCache::default();
+        let (requests, _service) = mpsc::channel::<IconRequest>();
+        let mut actions = Vec::new();
+        let mut run = |events: Vec<egui::Event>, actions: &mut Vec<RowAction>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let mut hover = HoverSync::default();
+                show(
+                    ui,
+                    &model,
+                    &mut icons,
+                    &requests,
+                    None,
+                    false,
+                    default_options(&mut hover),
+                    actions,
+                );
+            })
+        };
+        let output = run(Vec::new(), &mut actions);
+        let center = texts(&output.shapes)
+            .into_iter()
+            .find(|(text, _)| text == "On (2)")
+            .map(|(_, rect)| rect.center())
+            .expect("the Boot pill paints On (2)");
+        let _ = run(vec![egui::Event::PointerMoved(center)], &mut actions);
+        let _ = run(
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut actions,
+        );
+        let _ = run(
+            vec![egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut actions,
+        );
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                RowAction::OpenStartupEntry(id) if id == &enabled.id
+            )),
+            "Boot pill must open the first enabled entry"
+        );
+    }
+
+    #[test]
+    fn boot_column_render_fits_without_clipping_at_default_and_minimum_viewports() {
+        use crate::state::startup::StartupLinkIndex;
+        use crate::test_support::{paint, texts, THEMES};
+        use crate::worker::icons::{IconCache, IconRequest};
+        use rbu_core::{StartupEntry, StartupScope, StartupSource};
+        use std::path::PathBuf;
+        use std::sync::mpsc;
+
+        for theme_setting in THEMES {
+            for (width, height, viewport) in [(1280.0, 800.0, "default"), (960.0, 600.0, "960x600")]
+            {
+                let mut model = AppListModel::default();
+                let mut apps = vec![
+                    AppEntry::new("on", "On App", AppSource::Registry),
+                    AppEntry::new("off", "Off App", AppSource::Msi),
+                    AppEntry::new("none", "None App", AppSource::Registry),
+                ];
+                for app in &mut apps {
+                    app.install_location = Some(PathBuf::from(format!(r"C:\Apps\{}", app.id)));
+                }
+                model.set_apps(apps);
+                let entries = vec![
+                    StartupEntry::new(
+                        "On One",
+                        r"C:\Apps\on\one.exe",
+                        StartupSource::Run,
+                        StartupScope::User,
+                        true,
+                        "run:on-one",
+                    ),
+                    StartupEntry::new(
+                        "On Two",
+                        r"C:\Apps\on\two.exe",
+                        StartupSource::Run,
+                        StartupScope::User,
+                        true,
+                        "run:on-two",
+                    ),
+                    StartupEntry::new(
+                        "Off One",
+                        r"C:\Apps\off\one.exe",
+                        StartupSource::Run,
+                        StartupScope::User,
+                        false,
+                        "run:off-one",
+                    ),
+                ];
+                model.set_startup_links(StartupLinkIndex::build(&entries, model.install_owners()));
+                let shapes = paint(width, height, theme_setting, |ui| {
+                    let mut icons = IconCache::default();
+                    let (requests, _service) = mpsc::channel::<IconRequest>();
+                    let mut actions = Vec::new();
+                    let mut hover = HoverSync::default();
+                    show(
+                        ui,
+                        &model,
+                        &mut icons,
+                        &requests,
+                        None,
+                        false,
+                        default_options(&mut hover),
+                        &mut actions,
+                    );
+                });
+                let painted = texts(&shapes);
+                let labels: Vec<&str> = painted.iter().map(|(text, _)| text.as_str()).collect();
+                for expected in ["Boot", "On (2)", "Off"] {
+                    assert!(
+                        labels.contains(&expected),
+                        "{theme_setting:?} {viewport}: expected {expected:?}, got {labels:?}"
+                    );
+                }
+                for clipped in &shapes {
+                    let egui::Shape::Text(text) = &clipped.shape else {
+                        continue;
+                    };
+                    let rect = text_rect(text);
+                    let clip = clipped.clip_rect;
+                    assert!(
+                        rect.left() >= clip.left() - 0.5
+                            && rect.right() <= clip.right() + 0.5
+                            && rect.top() >= clip.top() - 0.5
+                            && rect.bottom() <= clip.bottom() + 0.5,
+                        "{theme_setting:?} {viewport}: clipped text {:?} {rect:?} in {clip:?}",
+                        text.galley.text()
+                    );
+                }
+            }
         }
     }
 
@@ -1096,8 +1376,8 @@ mod tests {
                     "{theme_setting:?}: {source:?} pill text lacks padding: {text_rect:?} in {pill:?}"
                 );
                     assert!(
-                    pill.width() <= WINDOWS_SOURCE_MIN,
-                    "{theme_setting:?}: {source:?} pill is {:.2}px wide, wider than WINDOWS_SOURCE_MIN {WINDOWS_SOURCE_MIN}",
+                    pill.width() <= SOURCE_MIN,
+                    "{theme_setting:?}: {source:?} pill is {:.2}px wide, wider than SOURCE_MIN {SOURCE_MIN}",
                     pill.width()
                 );
                     assert!(
@@ -1121,6 +1401,71 @@ mod tests {
                         "{theme_setting:?}: {source:?} Source pill needs its toned hairline"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn source_default_width_fits_windows_components_without_truncation() {
+        use crate::state::settings::ThemeSetting;
+        use crate::test_support::THEMES;
+
+        const {
+            assert!(SOURCE_MIN >= 118.0, "Source minimum left no breathing room");
+            assert!(SOURCE_MAX >= SOURCE_MIN);
+        }
+        for theme_setting in THEMES {
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let mut model = AppListModel::default();
+            model.filters.show_windows_features = true;
+            model.filters.show_windows_updates = true;
+            model.set_apps(vec![
+                AppEntry::new("feature", "Feature", AppSource::WindowsFeature),
+                AppEntry::new("update", "Update", AppSource::WindowsUpdate),
+            ]);
+            let shapes = paint_apps_table(theme_setting, &model);
+            for (label, source) in [
+                ("Windows feature", AppSource::WindowsFeature),
+                ("Windows update", AppSource::WindowsUpdate),
+            ] {
+                let (text_rect, clip) = shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            Some((text_rect(text), clipped.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{theme_setting:?}: {label:?} pill text missing"));
+                let pill = shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.fill == tokens.source_pill(source).fill
+                                && rect.stroke.width == 0.0
+                                && rect.corner_radius.nw == 9
+                                && (rect.rect.height() - 20.0).abs() < 0.01
+                                && rect.rect.contains(text_rect.center()) =>
+                        {
+                            Some(rect.rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{theme_setting:?}: {label:?} pill missing"));
+                assert!(
+                    pill.width() <= SOURCE_MIN + 0.01,
+                    "{theme_setting:?}: {label:?} pill {} wider than Source minimum {SOURCE_MIN}",
+                    pill.width()
+                );
+                assert!(
+                    text_rect.left() >= pill.left() + 7.5
+                        && pill.right() - text_rect.right() >= 7.5,
+                    "{theme_setting:?}: {label:?} lacks pill breathing room"
+                );
+                assert!(
+                    pill.left() >= clip.left() - 0.5 && pill.right() <= clip.right() + 0.5,
+                    "{theme_setting:?}: {label:?} pill is clipped: {pill:?} in {clip:?}"
+                );
             }
         }
     }
@@ -1244,17 +1589,16 @@ mod tests {
             checked += 1;
         }
         assert_eq!(
-            checked, 18,
-            "expected to check every painted Light status/source pill"
+            checked, 24,
+            "expected to check every painted Light status/source and Boot None pill"
         );
     }
 
     #[test]
     fn visible_columns_is_strictly_nested() {
-        let mut previous = visible_columns(400.0, ColumnVisibility::default(), false, SOURCE_MIN);
+        let mut previous = visible_columns(400.0, ColumnVisibility::default(), false);
         for width in 401..=1600 {
-            let current =
-                visible_columns(width as f32, ColumnVisibility::default(), false, SOURCE_MIN);
+            let current = visible_columns(width as f32, ColumnVisibility::default(), false);
             assert!(
                 current.contains(previous),
                 "width {width} lost a column that was visible at {}",
@@ -1263,48 +1607,47 @@ mod tests {
             previous = current;
         }
         assert_eq!(
-            visible_columns(1600.0, ColumnVisibility::default(), false, SOURCE_MIN),
+            visible_columns(1600.0, ColumnVisibility::default(), false),
             TableColumns::all()
         );
     }
 
     #[test]
     fn minimum_widths_never_exceed_the_table() {
-        for source_min in [SOURCE_MIN, WINDOWS_SOURCE_MIN] {
-            for width in 400..=1600 {
-                let columns =
-                    visible_columns(width as f32, ColumnVisibility::default(), false, source_min);
-                assert!(
-                    columns.min_width(source_min) <= width as f32 + 0.01,
-                    "width {width}: set needs {:.1}",
-                    columns.min_width(source_min)
-                );
-            }
+        for width in 400..=1600 {
+            let columns = visible_columns(width as f32, ColumnVisibility::default(), false);
+            assert!(
+                columns.min_width() <= width as f32 + 0.01,
+                "width {width}: set needs {:.1}",
+                columns.min_width()
+            );
         }
     }
 
     #[test]
     fn narrow_widths_keep_install_date_and_mandatory_columns() {
         for width in [800.0, 850.0, 900.0, 950.0] {
-            let columns = visible_columns(width, ColumnVisibility::default(), false, SOURCE_MIN);
+            let columns = visible_columns(width, ColumnVisibility::default(), false);
             assert!(columns.install_date, "Install date hidden at {width}");
-            assert!(width >= columns.min_width(SOURCE_MIN));
+            assert!(width >= columns.min_width());
         }
         // Drop order: Version -> Quiet -> Source -> Install date -> Publisher
-        // -> Certificate -> Boot. At 850 only Version goes; at 800 Quiet joins it.
-        let at_850 = visible_columns(850.0, ColumnVisibility::default(), false, SOURCE_MIN);
-        assert!(!at_850.version);
+        // -> Certificate -> Boot. With the wider Source column, 850 keeps
+        // Source after Version and Quiet drop; 800 then drops Source too.
+        let at_850 = visible_columns(850.0, ColumnVisibility::default(), false);
+        assert!(!at_850.version && !at_850.quiet);
         assert!(
-            at_850.quiet
-                && at_850.source
+            at_850.source
                 && at_850.install_date
                 && at_850.publisher
                 && at_850.certificate
                 && at_850.boot
         );
-        let at_800 = visible_columns(800.0, ColumnVisibility::default(), false, SOURCE_MIN);
-        assert!(!at_800.version && !at_800.quiet);
-        assert!(at_800.source && at_800.install_date && at_800.publisher && at_800.boot);
+        let at_800 = visible_columns(800.0, ColumnVisibility::default(), false);
+        assert!(!at_800.version && !at_800.quiet && !at_800.source);
+        assert!(at_800.install_date && at_800.publisher && at_800.boot);
+        let at_900 = visible_columns(900.0, ColumnVisibility::default(), false);
+        assert!(!at_900.version && !at_900.quiet && at_900.source);
         // User visibility is applied before auto-hide: hidden columns never
         // reappear and do not consume width.
         let user = ColumnVisibility {
@@ -1313,15 +1656,18 @@ mod tests {
             boot: false,
             ..ColumnVisibility::default()
         };
-        let at_800_user = visible_columns(800.0, user, false, SOURCE_MIN);
+        let at_800_user = visible_columns(800.0, user, false);
         assert!(!at_800_user.boot && at_800_user.source && at_800_user.install_date);
         // An inspector-docked budget hides the lowest-priority column earlier.
-        let plain = visible_columns(1000.0, ColumnVisibility::default(), false, SOURCE_MIN);
-        let with_inspector = visible_columns(1000.0, ColumnVisibility::default(), true, SOURCE_MIN);
-        assert!(plain.version, "1000px plain table fits every column");
+        let plain = visible_columns(1000.0, ColumnVisibility::default(), false);
+        let with_inspector = visible_columns(1000.0, ColumnVisibility::default(), true);
         assert!(
-            !with_inspector.version && with_inspector.quiet,
-            "inspector reserve drops Version at 1000px while the plain table keeps it"
+            !plain.version && plain.quiet,
+            "1000px plain table drops Version for the wider Source/Boot minimums"
+        );
+        assert!(
+            !with_inspector.version && !with_inspector.quiet,
+            "the inspector reserve drops Quiet at 1000px as well"
         );
         // Boot is last to go when all other optional columns are already hidden.
         let only_boot = ColumnVisibility {
@@ -1333,13 +1679,13 @@ mod tests {
             quiet: false,
             boot: true,
         };
-        let mut previous = visible_columns(380.0, only_boot, false, SOURCE_MIN);
+        let mut previous = visible_columns(380.0, only_boot, false);
         assert!(
             !previous.boot,
             "Boot auto-hides last once width is too tight"
         );
         for width in 381..=1200 {
-            let current = visible_columns(width as f32, only_boot, false, SOURCE_MIN);
+            let current = visible_columns(width as f32, only_boot, false);
             assert!(
                 current.contains(previous),
                 "nested at width {width}: boot={} previous={}",
@@ -1348,7 +1694,7 @@ mod tests {
             );
             previous = current;
         }
-        assert!(visible_columns(600.0, only_boot, false, SOURCE_MIN).boot);
+        assert!(visible_columns(600.0, only_boot, false).boot);
     }
 
     /// Paints the real table headlessly: the painted sort chevron must appear
@@ -1561,11 +1907,36 @@ mod tests {
                     1400.0,
                     vec![egui::Event::PointerMoved(egui::pos2(x, y))],
                 );
-                output.platform_output.cursor_icon == egui::CursorIcon::ResizeColumn
+                output.platform_output.cursor_icon == egui::CursorIcon::ResizeHorizontal
             })
             .expect("Publisher resize handle");
         let start = egui::pos2(separator, y);
-        let end = egui::pos2(start.x + 70.0, y);
+        let end = egui::pos2(start.x + 90.0, y);
+        let hovered = run(
+            &ctx,
+            &model,
+            &mut icons,
+            &requests,
+            &mut actions,
+            1400.0,
+            vec![egui::Event::PointerMoved(start)],
+        );
+        assert_eq!(
+            hovered.platform_output.cursor_icon,
+            egui::CursorIcon::ResizeHorizontal
+        );
+        let guide = theme::tokens_for(false).accent;
+        assert!(
+            hovered.shapes.iter().any(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => {
+                    rect.fill == guide
+                        && (rect.rect.width() - 2.0).abs() < 0.01
+                        && rect.rect.height() > HEADER_HEIGHT
+                }
+                _ => false,
+            }),
+            "hovering a divider must paint the crisp vertical guide"
+        );
         let _ = run(
             &ctx,
             &model,
@@ -1635,6 +2006,21 @@ mod tests {
             dragged_width > default_width + 40.0,
             "Publisher should follow the drag: {default_width:.1} -> {dragged_width:.1}"
         );
+        let install_before = header_left(&output, "Source") - header_left(&output, "Install date");
+        let install_after = header_left(&dragged, "Source") - header_left(&dragged, "Install date");
+        let certificate_before =
+            header_left(&output, "Quiet") - header_left(&output, "Certificate");
+        let certificate_after =
+            header_left(&dragged, "Quiet") - header_left(&dragged, "Certificate");
+        assert!(
+            (install_after - install_before).abs() <= 0.75 && install_after >= INSTALL_DATE_MIN,
+            "Publisher drag crushed Install date: {install_before:.1} -> {install_after:.1}"
+        );
+        assert!(
+            (certificate_after - certificate_before).abs() <= 0.75
+                && certificate_after >= CERTIFICATE_MIN,
+            "Publisher drag shifted Certificate: {certificate_before:.1} -> {certificate_after:.1}"
+        );
 
         let _ = run(
             &ctx,
@@ -1654,10 +2040,18 @@ mod tests {
             1200.0,
             vec![],
         );
-        let preserved = header_left(&narrower, "Version") - header_left(&narrower, "Publisher");
+        // The narrower viewport auto-hides Version instead of resetting the
+        // dragged Publisher width; whichever header follows Publisher proves it.
+        let labels = crate::test_support::texts(&narrower.shapes);
+        let next_label = if labels.iter().any(|(label, _)| label == "Version") {
+            "Version"
+        } else {
+            "Size"
+        };
+        let preserved = header_left(&narrower, next_label) - header_left(&narrower, "Publisher");
         let fresh_1200 = column_widths(1200.0).publisher + COLUMN_GAP;
         assert!(
-            preserved > fresh_1200 + 40.0,
+            preserved > fresh_1200 + 30.0,
             "window resize reset the dragged Publisher column: fresh@1200={fresh_1200:.1}, dragged={dragged_width:.1}, preserved={preserved:.1}"
         );
 
@@ -1702,6 +2096,243 @@ mod tests {
                 .iter()
                 .any(|(label, _)| label == "Name"),
             "Name must survive the narrowed table"
+        );
+    }
+
+    #[test]
+    fn hidden_table_drag_resizes_source_without_crushing_metadata() {
+        use crate::state::settings::ThemeSetting;
+        use rbu_core::{AppEntry, AppSource};
+        use std::sync::mpsc;
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut model = AppListModel::default();
+        model.set_apps(vec![
+            AppEntry::new("a", "Alpha", AppSource::Registry),
+            AppEntry::new("b", "Beta", AppSource::Msi),
+        ]);
+        let hidden: Vec<String> = model.apps.iter().map(|app| app.id.clone()).collect();
+        model.hide_apps(&hidden);
+        model.show_hidden = true;
+        model.recompute();
+        assert_eq!(model.visible_count(), 2);
+
+        let mut icons = IconCache::default();
+        let (requests, _service) = mpsc::channel::<IconRequest>();
+        let mut actions = Vec::new();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>| {
+            time += 1.0;
+            run_apps_frame(
+                &ctx,
+                &model,
+                &mut icons,
+                &requests,
+                &mut actions,
+                1400.0,
+                time,
+                events,
+            )
+        };
+        let _ = frame(Vec::new());
+        let output = frame(Vec::new());
+        let header_left = |output: &egui::FullOutput, label: &str| {
+            crate::test_support::texts(&output.shapes)
+                .into_iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, rect)| rect.left())
+                .unwrap_or_else(|| panic!("the hidden table paints {label:?}"))
+        };
+        let y = crate::test_support::texts(&output.shapes)
+            .into_iter()
+            .find(|(text, _)| text == "Source")
+            .expect("Source header")
+            .1
+            .center()
+            .y;
+        let certificate = header_left(&output, "Certificate");
+        let separator = (1..=24)
+            .map(|offset| certificate - offset as f32)
+            .find(|&x| {
+                frame(vec![egui::Event::PointerMoved(egui::pos2(x, y))])
+                    .platform_output
+                    .cursor_icon
+                    == egui::CursorIcon::ResizeHorizontal
+            })
+            .expect("Hidden Source resize handle");
+        let before_source = certificate - header_left(&output, "Source");
+        let before_install = header_left(&output, "Source") - header_left(&output, "Install date");
+        let before_cert = header_left(&output, "Quiet") - certificate;
+
+        let start = egui::pos2(separator, y);
+        let end = egui::pos2(start.x + 50.0, y);
+        let _ = frame(vec![egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let _ = frame(vec![egui::Event::PointerMoved(end)]);
+        let _ = frame(vec![egui::Event::PointerMoved(end)]);
+        let _ = frame(vec![egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let _ = frame(Vec::new());
+        let dragged = frame(Vec::new());
+
+        let certificate_after = header_left(&dragged, "Certificate");
+        let after_source = certificate_after - header_left(&dragged, "Source");
+        let after_install = header_left(&dragged, "Source") - header_left(&dragged, "Install date");
+        let after_cert = header_left(&dragged, "Quiet") - certificate_after;
+        assert!(
+            after_source > before_source + 35.0,
+            "Hidden Source did not follow the drag: {before_source:.1} -> {after_source:.1}"
+        );
+        assert!(
+            (after_install - before_install).abs() <= 0.75 && after_install >= INSTALL_DATE_MIN,
+            "Hidden Source drag crushed Install date: {before_install:.1} -> {after_install:.1}"
+        );
+        assert!(
+            (after_cert - before_cert).abs() <= 0.75 && after_cert >= CERTIFICATE_MIN,
+            "Hidden Source drag shifted Certificate: {before_cert:.1} -> {after_cert:.1}"
+        );
+    }
+
+    #[test]
+    fn divider_double_click_resets_only_the_resized_column() {
+        use crate::state::settings::ThemeSetting;
+        use rbu_core::{AppEntry, AppSource};
+        use std::sync::mpsc;
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut applied_theme = None;
+        let mut applied_dark = None;
+        theme::apply(
+            &ctx,
+            ThemeSetting::Light,
+            &mut applied_theme,
+            &mut applied_dark,
+        );
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut model = AppListModel::default();
+        model.set_apps(vec![
+            AppEntry::new("a", "Alpha", AppSource::Registry),
+            AppEntry::new("b", "Beta", AppSource::Msi),
+        ]);
+        let mut icons = IconCache::default();
+        let (requests, _service) = mpsc::channel::<IconRequest>();
+        let mut actions = Vec::new();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>| {
+            time += 0.05;
+            run_apps_frame(
+                &ctx,
+                &model,
+                &mut icons,
+                &requests,
+                &mut actions,
+                1400.0,
+                time,
+                events,
+            )
+        };
+        let _ = frame(Vec::new());
+        let output = frame(Vec::new());
+        let header_left = |output: &egui::FullOutput, label: &str| {
+            crate::test_support::texts(&output.shapes)
+                .into_iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, rect)| rect.left())
+                .unwrap_or_else(|| panic!("the table paints {label:?}"))
+        };
+        let default_width = header_left(&output, "Version") - header_left(&output, "Publisher");
+        let y = crate::test_support::texts(&output.shapes)
+            .into_iter()
+            .find(|(text, _)| text == "Version")
+            .expect("Version header")
+            .1
+            .center()
+            .y;
+        let version_left = header_left(&output, "Version");
+        let separator = (1..=24)
+            .map(|offset| version_left - offset as f32)
+            .find(|&x| {
+                frame(vec![egui::Event::PointerMoved(egui::pos2(x, y))])
+                    .platform_output
+                    .cursor_icon
+                    == egui::CursorIcon::ResizeHorizontal
+            })
+            .expect("Publisher resize handle");
+        let start = egui::pos2(separator, y);
+        let end = egui::pos2(start.x + 60.0, y);
+        let _ = frame(vec![egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let _ = frame(vec![egui::Event::PointerMoved(end)]);
+        let _ = frame(vec![egui::Event::PointerMoved(end)]);
+        let _ = frame(vec![egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let _ = frame(Vec::new());
+        let dragged = frame(Vec::new());
+        let dragged_width = header_left(&dragged, "Version") - header_left(&dragged, "Publisher");
+        assert!(
+            dragged_width > default_width + 40.0,
+            "Publisher did not resize before reset: {default_width:.1} -> {dragged_width:.1}"
+        );
+
+        let version_left = header_left(&dragged, "Version");
+        let reset_x = (1..=24)
+            .map(|offset| version_left - offset as f32)
+            .find(|&x| {
+                frame(vec![egui::Event::PointerMoved(egui::pos2(x, y))])
+                    .platform_output
+                    .cursor_icon
+                    == egui::CursorIcon::ResizeHorizontal
+            })
+            .expect("resized Publisher handle");
+        let reset_at = egui::pos2(reset_x, y);
+        let _ = frame(vec![egui::Event::PointerMoved(reset_at)]);
+        for _ in 0..2 {
+            let _ = frame(vec![egui::Event::PointerButton {
+                pos: reset_at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            let _ = frame(vec![egui::Event::PointerButton {
+                pos: reset_at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let _ = frame(Vec::new());
+        let reset = frame(Vec::new());
+        let reset_width = header_left(&reset, "Version") - header_left(&reset, "Publisher");
+        assert!(
+            (reset_width - default_width).abs() <= 1.5,
+            "double-click did not reset Publisher: default={default_width:.1}, reset={reset_width:.1}"
         );
     }
 
@@ -1793,11 +2424,11 @@ mod tests {
         }
 
         let header_band = header_band.expect("header band was painted");
-        // Three badges (Unsigned, Maybe, and the Registry Source pill), each
-        // painted as a fill plus an inside stroke.
+        // Four pills (Unsigned, Maybe, the Registry Source pill, and the
+        // neutral Boot None pill), each painted as a fill plus an inside stroke.
         assert_eq!(
             pills.len(),
-            6,
+            8,
             "expected the Unsigned, Maybe, and Source pills"
         );
         for pill in &pills {
@@ -2334,22 +2965,41 @@ mod tests {
     #[test]
     fn boot_column_is_present_by_default_and_obeys_the_visibility_toggle() {
         use crate::state::settings::ThemeSetting;
-        use crate::state::startup::StartupPresence;
+        use crate::state::startup::{StartupLinkIndex, StartupPresence};
         use crate::test_support::{paint, texts};
         use crate::worker::icons::{IconCache, IconRequest};
-        use std::collections::BTreeMap;
+        use std::path::PathBuf;
         use std::sync::mpsc;
 
         let mut model = AppListModel::default();
-        model.set_apps(vec![
+        let mut apps = vec![
             AppEntry::new("alpha", "Alpha", AppSource::Registry),
             AppEntry::new("beta", "Beta", AppSource::Msi),
             AppEntry::new("gamma", "Gamma", AppSource::Msi),
-        ]);
-        model.set_startup_presence(BTreeMap::from([
-            ("alpha".to_owned(), StartupPresence::Enabled(1)),
-            ("beta".to_owned(), StartupPresence::Disabled),
-        ]));
+        ];
+        for app in &mut apps {
+            app.install_location = Some(PathBuf::from(format!(r"C:\Apps\{}", app.id)));
+        }
+        model.set_apps(apps);
+        let entries = vec![
+            rbu_core::StartupEntry::new(
+                "Alpha",
+                r"C:\Apps\alpha\alpha.exe",
+                rbu_core::StartupSource::Run,
+                rbu_core::StartupScope::User,
+                true,
+                "run:alpha",
+            ),
+            rbu_core::StartupEntry::new(
+                "Beta",
+                r"C:\Apps\beta\beta.exe",
+                rbu_core::StartupSource::Run,
+                rbu_core::StartupScope::User,
+                false,
+                "run:beta",
+            ),
+        ];
+        model.set_startup_links(StartupLinkIndex::build(&entries, model.install_owners()));
         assert_eq!(model.startup_presence("alpha"), StartupPresence::Enabled(1));
         assert_eq!(model.startup_presence("gamma"), StartupPresence::None);
 

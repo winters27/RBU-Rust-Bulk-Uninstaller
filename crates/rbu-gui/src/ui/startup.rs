@@ -10,9 +10,9 @@ use egui_extras::{Column, TableBuilder};
 use rbu_core::{StartupEntry, StartupListing, StartupScope, StartupSource};
 
 use crate::state::startup::{
-    plan_bulk, retain_present_delete_targets, scope_label, source_label, startup_warning_ids,
-    BulkAction, BulkPlan, StartupFilters, StartupSelection, StartupSort, StartupSortColumn,
-    StartupView,
+    matches_search_query, plan_bulk, retain_present_delete_targets, scope_label, source_label,
+    startup_warning_ids, BulkAction, BulkPlan, StartupFilters, StartupSelection, StartupSort,
+    StartupSortColumn, StartupView,
 };
 use crate::state::view_model::AppListModel;
 use crate::theme;
@@ -49,13 +49,13 @@ const NAME_MAX: f32 = 260.0;
 const COMMAND_MIN: f32 = 132.0;
 /// Owning application, shown when a startup command resolves into an install.
 const APP_MIN: f32 = 72.0;
-const APP_MAX: f32 = 140.0;
+const APP_MAX: f32 = 220.0;
 const SOURCE_MIN: f32 = 64.0;
-const SOURCE_MAX: f32 = 84.0;
+const SOURCE_MAX: f32 = 180.0;
 const SCOPE_MIN: f32 = 64.0;
-const SCOPE_MAX: f32 = 84.0;
+const SCOPE_MAX: f32 = 160.0;
 const STATUS_MIN: f32 = 82.0;
-const STATUS_MAX: f32 = 96.0;
+const STATUS_MAX: f32 = 140.0;
 /// Narrowest table this layout needs with every column shown, inter-column gaps
 /// included. Fits the 936px central panel at the 960px minimum window.
 pub const MIN_TABLE_WIDTH: f32 = SELECT_WIDTH
@@ -96,6 +96,14 @@ pub enum StartupAction {
     RestartAsAdmin,
     /// Flip the persisted sidebar collapse state from the action toolbar.
     ToggleSidebar,
+}
+
+/// Result of revealing one Startup entry: its display name and whether the
+/// current search or chips had to be relaxed to bring it back on screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupReveal {
+    pub name: String,
+    pub adjusted_filters: bool,
 }
 
 /// The non-state inputs the view needs, bundled so the signature stays readable.
@@ -260,6 +268,76 @@ impl StartupUiState {
         self.sync_view();
         let visible = self.visible_ids();
         self.selection.select_all(&visible);
+    }
+
+    /// Reveal one Startup row for a Boot/Inspector jump. Only filters that
+    /// actually exclude the target are relaxed; the entry is then focused and
+    /// the table receives a one-shot scroll-to-row request.
+    pub fn reveal_entry(&mut self, entry_id: &str) -> Option<StartupReveal> {
+        let entry = self
+            .listing
+            .as_ref()?
+            .entries
+            .iter()
+            .find(|entry| entry.id == entry_id)?
+            .clone();
+        let warning = self.warnings.contains(entry_id);
+        let mut adjusted = false;
+
+        if !matches_search_query(&entry, &self.query) {
+            self.query.clear();
+            adjusted = true;
+        }
+        if self
+            .filters
+            .enabled
+            .is_some_and(|enabled| enabled != entry.enabled)
+        {
+            self.filters.enabled = None;
+            adjusted = true;
+        }
+        if self.filters.warnings_only && !warning {
+            self.filters.warnings_only = false;
+            adjusted = true;
+        }
+        if self.filters.scope.is_some_and(|scope| scope != entry.scope) {
+            self.filters.scope = None;
+            adjusted = true;
+        }
+        if !self.filters.matches_source(entry.source) {
+            self.filters.clear_sources();
+            adjusted = true;
+        }
+
+        self.sync_view();
+        if !self.view.indices().iter().any(|index| {
+            self.listing
+                .as_ref()
+                .and_then(|listing| listing.entries.get(*index))
+                .is_some_and(|candidate| candidate.id == entry_id)
+        }) {
+            // Safety net for any future Startup filter: guarantee the jump
+            // target is visible rather than landing on a filtered-empty table.
+            self.query.clear();
+            self.filters = StartupFilters::default();
+            self.sync_view();
+            adjusted = true;
+        }
+        let visible = self.view.indices().iter().any(|index| {
+            self.listing
+                .as_ref()
+                .and_then(|listing| listing.entries.get(*index))
+                .is_some_and(|candidate| candidate.id == entry_id)
+        });
+        if !visible {
+            return None;
+        }
+        self.focused = Some(entry_id.to_owned());
+        self.scroll_to = Some(entry_id.to_owned());
+        Some(StartupReveal {
+            name: entry.name,
+            adjusted_filters: adjusted,
+        })
     }
 
     /// The entry the docked Inspector shows, if it is still listed.
@@ -457,6 +535,29 @@ pub fn show(
     if warnings_shown {
         ui.add_space(8.0);
     }
+    let chips = state.filters.active_chips();
+    if !chips.is_empty() {
+        let labels: Vec<String> = chips.iter().map(|chip| chip.label()).collect();
+        let bar = crate::ui::active_filter_bar(ui, &labels);
+        let mut changed = false;
+        if let Some(index) = bar.dismissed {
+            if let Some(chip) = chips.get(index) {
+                state.filters.clear_chip(*chip);
+                changed = true;
+            }
+        }
+        if bar.clear_all {
+            state.filters = StartupFilters::default();
+            changed = true;
+        }
+        if changed {
+            state.sync_view();
+            let visible = state.visible_ids();
+            state.selection.retain_visible(&visible);
+            state.prune_focus();
+        }
+        ui.add_space(6.0);
+    }
     if total == 0 {
         chrome::empty_hint(ui);
         return;
@@ -580,7 +681,9 @@ mod tests {
         MIN_TABLE_WIDTH, NAME_MAX,
     };
     use crate::state::settings::ThemeSetting;
-    use crate::state::startup::{StartupFilters, StartupSort, StartupSortColumn};
+    use crate::state::startup::{
+        startup_source_index, StartupFilters, StartupSort, StartupSortColumn,
+    };
     use crate::state::view_model::AppListModel;
     use crate::theme;
     use crate::worker::icons::{IconCache, IconRequest};
@@ -1162,6 +1265,53 @@ mod tests {
     }
 
     #[test]
+    fn reveal_entry_relaxes_only_conflicting_startup_filters() {
+        let mut state = state();
+        let id = state.listing.as_ref().expect("listing").entries[0]
+            .id
+            .clone();
+        let run = 1 << startup_source_index(StartupSource::Run);
+        let folder = 1 << startup_source_index(StartupSource::StartupFolder);
+        state.query = "spotify".to_owned();
+        state.filters = StartupFilters {
+            enabled: Some(true),
+            warnings_only: false,
+            scope: Some(StartupScope::User),
+            sources: run,
+        };
+        let reveal = state.reveal_entry(&id).expect("Spotify is listed");
+        assert!(!reveal.adjusted_filters, "nothing hid the target");
+        assert_eq!(state.query, "spotify");
+        assert_eq!(state.filters.enabled, Some(true));
+        assert_eq!(state.filters.scope, Some(StartupScope::User));
+        assert_eq!(state.filters.sources, run);
+
+        state.query = "zzz".to_owned();
+        state.filters = StartupFilters {
+            enabled: Some(false),
+            // Spotify's fixture target is missing, so warnings_only is not a conflict.
+            warnings_only: true,
+            scope: Some(StartupScope::Machine),
+            sources: folder,
+        };
+        let reveal = state
+            .reveal_entry(&id)
+            .expect("relaxed filters reveal Spotify");
+        assert!(reveal.adjusted_filters);
+        assert!(state.query.is_empty());
+        assert_eq!(state.filters.enabled, None);
+        assert_eq!(state.filters.scope, None);
+        assert_eq!(state.filters.sources, 0);
+        assert!(
+            state.filters.warnings_only,
+            "non-conflicting filter stays set"
+        );
+        assert_eq!(state.focused.as_deref(), Some(id.as_str()));
+        assert_eq!(state.scroll_to.as_deref(), Some(id.as_str()));
+        assert!(state.focused_row().is_some());
+    }
+
+    #[test]
     fn enabling_the_selection_sends_one_batch_command() {
         let mut harness = Harness::new(state(), ThemeSetting::Light, false);
         // Spotify is enabled, OneDrive is machine-wide: select Spotify + OneDrive so
@@ -1555,6 +1705,75 @@ mod tests {
         );
         assert!(narrow.escaped.is_empty(), "{:?}", narrow.escaped);
         assert!(wide.escaped.is_empty(), "{:?}", wide.escaped);
+    }
+
+    #[test]
+    fn startup_source_drag_resizes_only_source_and_preserves_scope_width() {
+        let mut harness = Harness::new(state(), ThemeSetting::Light, false);
+        let _ = harness.run(Vec::new(), 1280.0, 600.0);
+        let output = harness.run(Vec::new(), 1280.0, 600.0);
+        let header_left = |output: &egui::FullOutput, label: &str| {
+            crate::test_support::texts(&output.shapes)
+                .into_iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, rect)| rect.left())
+                .unwrap_or_else(|| panic!("the Startup table paints the {label:?} header"))
+        };
+        let before_source = header_left(&output, "Scope") - header_left(&output, "Source");
+        let before_scope = header_left(&output, "Status") - header_left(&output, "Scope");
+        let scope = crate::test_support::texts(&output.shapes)
+            .into_iter()
+            .find(|(text, _)| text == "Scope")
+            .expect("Scope header")
+            .1;
+        let y = scope.center().y;
+        let separator = (1..=24)
+            .map(|offset| scope.left() - offset as f32)
+            .find(|&x| {
+                harness
+                    .run(
+                        vec![egui::Event::PointerMoved(egui::pos2(x, y))],
+                        1280.0,
+                        600.0,
+                    )
+                    .platform_output
+                    .cursor_icon
+                    == egui::CursorIcon::ResizeHorizontal
+            })
+            .expect("Startup Source resize handle");
+        let start = egui::pos2(separator, y);
+        let end = egui::pos2(start.x + 50.0, y);
+        for events in [
+            vec![egui::Event::PointerMoved(start)],
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerMoved(end)],
+            vec![egui::Event::PointerMoved(end)],
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            Vec::new(),
+        ] {
+            let _ = harness.run(events, 1280.0, 600.0);
+        }
+        let dragged = harness.run(Vec::new(), 1280.0, 600.0);
+        let after_source = header_left(&dragged, "Scope") - header_left(&dragged, "Source");
+        let after_scope = header_left(&dragged, "Status") - header_left(&dragged, "Scope");
+        assert!(
+            after_source > before_source + 35.0,
+            "Startup Source did not follow the drag: {before_source:.1} -> {after_source:.1}"
+        );
+        assert!(
+            (after_scope - before_scope).abs() <= 0.75 && after_scope >= super::SCOPE_MIN,
+            "Startup Source drag shifted Scope: {before_scope:.1} -> {after_scope:.1}"
+        );
     }
 
     #[test]
@@ -2074,6 +2293,53 @@ mod tests {
     }
 
     #[test]
+    fn startup_active_filter_chips_remove_filters_and_stay_visible_when_sidebar_collapsed() {
+        let mut harness = Harness::new(state(), ThemeSetting::Light, false);
+        harness.state.filters.enabled = Some(true);
+        harness.state.filters.only_source(StartupSource::Run);
+        let painted = harness.paint_shell(960.0, 600.0);
+        for expected in [
+            "Active filters",
+            "Enabled  ×",
+            "Source: Run  ×",
+            "Clear all",
+        ] {
+            assert!(
+                painted.labels.iter().any(|label| label == expected),
+                "missing pinned startup chip {expected:?}: {:?}",
+                painted.labels
+            );
+        }
+        assert!(painted.escaped.is_empty(), "{:?}", painted.escaped);
+        assert!(painted.clipped.is_empty(), "{:?}", painted.clipped);
+
+        harness.sidebar_collapsed = true;
+        let collapsed = harness.paint_shell(960.0, 600.0);
+        assert!(collapsed
+            .labels
+            .iter()
+            .any(|label| label == "Active filters"));
+        assert!(collapsed.labels.iter().any(|label| label == "Enabled  ×"));
+        assert!(!collapsed.labels.iter().any(|label| label == "STATUS"));
+
+        harness.click_shell("Enabled  ×", 0, 960.0, 600.0);
+        assert_eq!(harness.state.filters.enabled, None);
+        assert!(harness.state.filters.source_is_only(StartupSource::Run));
+        let after_chip = harness.paint_shell(960.0, 600.0);
+        assert!(!after_chip.labels.iter().any(|label| label == "Enabled  ×"));
+        assert!(after_chip
+            .labels
+            .iter()
+            .any(|label| label == "Source: Run  ×"));
+
+        harness.click_shell("Clear all", 0, 960.0, 600.0);
+        assert_eq!(harness.state.filters, StartupFilters::default());
+        let cleared = harness.paint_shell(960.0, 600.0);
+        assert!(!cleared.labels.iter().any(|label| label == "Active filters"));
+        assert_eq!(harness.state.row_count(), 4);
+    }
+
+    #[test]
     fn startup_sidebar_only_scope_status_and_clear_filters_drive_the_table() {
         let mut harness = Harness::new(state(), ThemeSetting::Light, false);
         let _ = harness.paint_shell(960.0, 600.0);
@@ -2105,6 +2371,62 @@ mod tests {
     }
 
     #[test]
+    fn active_scope_marks_the_selected_pill_and_dims_the_excluded_one() {
+        for theme_setting in [ThemeSetting::Light, ThemeSetting::Dark] {
+            let tokens = theme::tokens_for(theme_setting == ThemeSetting::Dark);
+            let mut harness = Harness::new(state(), theme_setting, false);
+            harness.state.filters.scope = Some(StartupScope::User);
+            let painted = harness.paint_shell(960.0, 600.0);
+
+            let user = painted_pills_for_label(&painted.shapes, "User 2")
+                .into_iter()
+                .find(|(rect, _)| rect.center().x < crate::state::settings::SIDEBAR_WIDTH_DEFAULT)
+                .expect("sidebar User scope pill");
+            assert_eq!(
+                user.1,
+                tokens.startup_scope_pill(StartupScope::User),
+                "{theme_setting:?}: active scope pill must use its bright token triplet"
+            );
+            let user_checks = painted
+                .shapes
+                .iter()
+                .filter(|clipped| match &clipped.shape {
+                    egui::Shape::LineSegment { points, stroke }
+                        if stroke.color == user.1.text && (stroke.width - 1.4).abs() < 0.01 =>
+                    {
+                        user.0.contains(points[0]) && user.0.contains(points[1])
+                    }
+                    _ => false,
+                })
+                .count();
+            assert!(
+                user_checks >= 2,
+                "{theme_setting:?}: active scope pill lacks its check indicator"
+            );
+
+            let machine = painted_pills_for_label(&painted.shapes, "Machine 2")
+                .into_iter()
+                .find(|(rect, _)| rect.center().x < crate::state::settings::SIDEBAR_WIDTH_DEFAULT)
+                .expect("sidebar Machine scope pill");
+            assert_eq!(
+                machine.1,
+                theme::PillColors {
+                    fill: tokens.surface_subtle,
+                    border: tokens.border,
+                    text: tokens.text_faint,
+                },
+                "{theme_setting:?}: excluded scope pill must be visibly muted"
+            );
+
+            harness.click_shell("User 2", 0, 960.0, 600.0);
+            assert_eq!(
+                harness.state.filters.scope, None,
+                "{theme_setting:?}: clicking the active scope must clear it"
+            );
+        }
+    }
+
+    #[test]
     fn startup_sidebar_collapse_toggle_collapses_and_restores_the_panel() {
         let mut harness = Harness::new(state(), ThemeSetting::Light, false);
         let expanded = harness.paint_shell(960.0, 600.0);
@@ -2112,7 +2434,8 @@ mod tests {
         assert!(!harness.sidebar_collapsed);
 
         // The 28x28 toggle is the first control of the central action bar.
-        let toggle = egui::pos2(240.0 + 12.0 + 14.0, 10.0 + 14.0);
+        let sidebar = crate::state::settings::SIDEBAR_WIDTH_DEFAULT;
+        let toggle = egui::pos2(sidebar + 12.0 + 14.0, 10.0 + 14.0);
         harness.click_shell_at(toggle, 960.0, 600.0);
         assert!(harness.sidebar_collapsed, "clicking the toggle collapses");
         let collapsed = harness.paint_shell(960.0, 600.0);
@@ -2141,9 +2464,10 @@ mod tests {
             for source in crate::state::startup::STARTUP_SOURCES {
                 let label = crate::state::startup::source_label(source);
                 let pills = painted_pills_for_label(&painted.shapes, label);
-                let (sidebar, table): (Vec<_>, Vec<_>) = pills
-                    .into_iter()
-                    .partition(|(rect, _)| rect.center().x < 240.0);
+                let (sidebar, table): (Vec<_>, Vec<_>) =
+                    pills.into_iter().partition(|(rect, _)| {
+                        rect.center().x < crate::state::settings::SIDEBAR_WIDTH_DEFAULT
+                    });
                 assert_eq!(sidebar.len(), 1, "{theme_setting:?} sidebar {label}");
                 assert_eq!(table.len(), 1, "{theme_setting:?} table {label}");
                 let expected = tokens.startup_source_pill(source);
@@ -2168,9 +2492,9 @@ mod tests {
                 // The sidebar pill includes its live count; the table pill is
                 // the bare scope label. They must still resolve the same triplet.
                 let pills = painted_pills_for_label(&painted.shapes, &format!("{label} 2"));
-                let (sidebar, _): (Vec<_>, Vec<_>) = pills
-                    .into_iter()
-                    .partition(|(rect, _)| rect.center().x < 240.0);
+                let (sidebar, _): (Vec<_>, Vec<_>) = pills.into_iter().partition(|(rect, _)| {
+                    rect.center().x < crate::state::settings::SIDEBAR_WIDTH_DEFAULT
+                });
                 let table = painted_pills_for_label(&painted.shapes, label);
                 assert_eq!(sidebar.len(), 1, "{theme_setting:?} sidebar {label}");
                 assert!(

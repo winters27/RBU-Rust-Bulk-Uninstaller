@@ -380,12 +380,17 @@ mod tests {
                 failures: Vec::new(),
             });
             state.focused = Some(entry.id.clone());
+            let mut model = model();
+            model.set_startup_links(crate::state::startup::StartupLinkIndex::build(
+                std::slice::from_ref(&entry),
+                model.install_owners(),
+            ));
             let (requests, _request_rx) = mpsc::channel();
             let (commands, _sent) = mpsc::channel();
             Self {
                 ctx,
                 entry,
-                model: model(),
+                model,
                 state,
                 icons: IconCache::default(),
                 requests,
@@ -418,7 +423,7 @@ mod tests {
                 elevated,
                 ..
             } = self;
-            let owner = entry.owner(model.install_owners());
+            let owner = model.startup_links().owner_for_entry(&entry.id);
             ctx.run_ui(input, |ui| {
                 let mut context = StartupContext {
                     elevated: *elevated,

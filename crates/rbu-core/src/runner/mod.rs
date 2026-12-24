@@ -8,7 +8,7 @@ pub use events::{
     QueueControl, QueueEvent, QueueEvents, QueueItemStatus, QueueResult, QueueSummary,
 };
 pub use process::{
-    AppxRemover, LockingProcess, ProcessControl, ProcessLauncher, ProcessOutcome, RunnerError,
-    RunningProcess, Sleeper, SystemSleeper,
+    AppxRemover, CancelSignal, CancellationToken, LockingProcess, ProcessControl, ProcessLauncher,
+    ProcessOutcome, RunnerError, RunningProcess, Sleeper, SystemSleeper,
 };
 pub use queue::{plan_queue_orders, RunnerDeps, UninstallOptions, UninstallQueue};

@@ -136,6 +136,7 @@ pub struct InMemoryFileSystem {
     files: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
     dirs: Arc<Mutex<HashSet<PathBuf>>>,
     reparse_points: Arc<Mutex<HashSet<PathBuf>>>,
+    canonical_aliases: Arc<HashMap<PathBuf, PathBuf>>,
 }
 
 impl InMemoryFileSystem {
@@ -167,6 +168,26 @@ impl InMemoryFileSystem {
         self
     }
 
+    pub fn with_canonical_alias(
+        mut self,
+        alias: impl Into<PathBuf>,
+        canonical: impl Into<PathBuf>,
+    ) -> Self {
+        Arc::make_mut(&mut self.canonical_aliases).insert(alias.into(), canonical.into());
+        self
+    }
+
+    fn resolve(&self, path: &Path) -> PathBuf {
+        self.canonical_aliases
+            .iter()
+            .find_map(|(alias, canonical)| {
+                path.strip_prefix(alias)
+                    .ok()
+                    .map(|rest| canonical.join(rest))
+            })
+            .unwrap_or_else(|| path.to_path_buf())
+    }
+
     fn insert_file(&self, path: PathBuf, bytes: Vec<u8>) {
         self.add_parents(&path);
         self.files.lock().unwrap().insert(path, bytes);
@@ -185,6 +206,7 @@ impl InMemoryFileSystem {
 
 impl FileSystem for InMemoryFileSystem {
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntryInfo>> {
+        let path = &self.resolve(path);
         if !self.is_dir(path) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -216,6 +238,7 @@ impl FileSystem for InMemoryFileSystem {
     }
 
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
+        let path = &self.resolve(path);
         let files = self.files.lock().unwrap();
         let bytes = files
             .get(path)
@@ -224,6 +247,7 @@ impl FileSystem for InMemoryFileSystem {
     }
 
     fn read_prefix(&self, path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+        let path = &self.resolve(path);
         let files = self.files.lock().unwrap();
         let bytes = files
             .get(path)
@@ -233,14 +257,17 @@ impl FileSystem for InMemoryFileSystem {
     }
 
     fn exists(&self, path: &Path) -> bool {
+        let path = &self.resolve(path);
         self.files.lock().unwrap().contains_key(path) || self.dirs.lock().unwrap().contains(path)
     }
 
     fn is_dir(&self, path: &Path) -> bool {
+        let path = &self.resolve(path);
         self.dirs.lock().unwrap().contains(path)
     }
 
     fn file_size(&self, path: &Path) -> Option<u64> {
+        let path = &self.resolve(path);
         self.files
             .lock()
             .unwrap()
@@ -249,7 +276,12 @@ impl FileSystem for InMemoryFileSystem {
     }
 
     fn is_reparse_point(&self, path: &Path) -> bool {
+        let path = &self.resolve(path);
         self.reparse_points.lock().unwrap().contains(path)
+    }
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        Ok(self.resolve(path))
     }
 }
 

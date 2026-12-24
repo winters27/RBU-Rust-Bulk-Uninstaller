@@ -41,6 +41,7 @@ fn reports_provider_failure_without_losing_other_results() {
         DiscoveryOptions {
             verify_signatures: false,
             scan_orphans: false,
+            ..DiscoveryOptions::default()
         },
     );
 
@@ -68,6 +69,7 @@ fn sorts_by_display_name_then_id() {
         DiscoveryOptions {
             verify_signatures: false,
             scan_orphans: false,
+            ..DiscoveryOptions::default()
         },
     );
     let ids: Vec<_> = engine
@@ -99,6 +101,7 @@ fn merges_duplicate_provider_results() {
         DiscoveryOptions {
             verify_signatures: false,
             scan_orphans: false,
+            ..DiscoveryOptions::default()
         },
     );
     let apps = engine.discover().apps;
@@ -207,6 +210,7 @@ fn orphan_pass_excludes_claimed_locations() {
         DiscoveryOptions {
             verify_signatures: false,
             scan_orphans: true,
+            ..DiscoveryOptions::default()
         },
     );
 

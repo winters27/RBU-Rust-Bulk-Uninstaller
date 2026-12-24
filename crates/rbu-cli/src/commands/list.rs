@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use rbu_core::ports::FileSystem;
 use rbu_core::util::format_bytes;
-use rbu_core::{AppEntry, AppSource, CertificateStatus, DiscoveryReport};
+use rbu_core::{AppEntry, AppSource, CertificateStatus, DiscoveryOptions, DiscoveryReport};
 
 use crate::cli::{ListArgs, SortField};
 use crate::commands::{installer_name, source_name};
@@ -19,7 +19,13 @@ pub fn run(args: ListArgs, context: &Context) -> Result<ExitStatus, CommandError
         ));
     }
 
-    let report = context.discovery().discover();
+    let options = list_discovery_options(&args, context.verifies_signatures());
+    let report = context
+        .discovery_with_options(
+            options.include_windows_features,
+            options.include_windows_updates,
+        )
+        .discover();
     for failure in &report.failures {
         eprintln!("warning: {}: {}", failure.provider, failure.message);
     }
@@ -71,6 +77,19 @@ pub fn run(args: ListArgs, context: &Context) -> Result<ExitStatus, CommandError
         report.failures.len()
     ));
     output::print_text(&text).map(|()| ExitStatus::Success)
+}
+
+/// Pick the optional providers this `list` command explicitly asked for.
+/// Default `rbu list` never starts WMI or CBS enumeration.
+pub(crate) fn list_discovery_options(args: &ListArgs, verify_signatures: bool) -> DiscoveryOptions {
+    DiscoveryOptions {
+        verify_signatures,
+        include_windows_features: args.include_features
+            || args.source == Some(AppSource::WindowsFeature),
+        include_windows_updates: args.include_updates
+            || args.source == Some(AppSource::WindowsUpdate),
+        ..DiscoveryOptions::default()
+    }
 }
 
 /// Decide whether one discovered app survives the filters.
@@ -160,7 +179,7 @@ fn option_order<T: Ord>(left: Option<T>, right: Option<T>, desc: bool) -> Orderi
 
 #[cfg(test)]
 mod tests {
-    use super::{keep_app, option_order, sort_apps};
+    use super::{keep_app, list_discovery_options, option_order, sort_apps};
     use crate::cli::{ListArgs, SortField};
     use rbu_core::ports::FileSystem;
     use rbu_core::util::format_bytes;
@@ -419,5 +438,34 @@ mod tests {
             &MissingFileSystem,
             ""
         ));
+    }
+
+    #[test]
+    fn list_only_opts_into_windows_component_providers_when_requested() {
+        let default = list_discovery_options(&args(), false);
+        assert!(!default.include_windows_features);
+        assert!(!default.include_windows_updates);
+        assert!(!default.verify_signatures);
+
+        let features = list_discovery_options(
+            &ListArgs {
+                include_features: true,
+                ..args()
+            },
+            true,
+        );
+        assert!(features.include_windows_features);
+        assert!(!features.include_windows_updates);
+        assert!(features.verify_signatures);
+
+        let updates = list_discovery_options(
+            &ListArgs {
+                source: Some(AppSource::WindowsUpdate),
+                ..args()
+            },
+            false,
+        );
+        assert!(!updates.include_windows_features);
+        assert!(updates.include_windows_updates);
     }
 }

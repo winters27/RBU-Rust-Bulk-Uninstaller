@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::paths::SystemPaths;
+use crate::ports::FileSystem;
 use crate::safety::PathRole;
 use crate::util::{is_path_child, normalize_path_key, path_is_within};
 
@@ -105,7 +106,8 @@ pub struct PathProtection {
 }
 
 impl PathProtection {
-    pub fn new(paths: &SystemPaths) -> Self {
+    pub fn new(fs: &dyn FileSystem, paths: &SystemPaths) -> Self {
+        let root_key = |path: &Path| normalize_path_key(&super::normalized_path(fs, path));
         let mut critical_paths: Vec<PathBuf> = [
             paths.program_files.clone(),
             paths.program_files_x86.clone(),
@@ -152,22 +154,19 @@ impl PathProtection {
         let critical = critical_paths
             .into_iter()
             .map(|root| {
-                let key = normalize_path_key(&root);
+                let key = root_key(&root);
                 (root, key)
             })
             .collect();
 
-        let windows = paths
-            .windows_dir
-            .as_ref()
-            .map(|path| normalize_path_key(path));
+        let windows = paths.windows_dir.as_ref().map(|path| root_key(path));
         let mut program_roots: Vec<String> = [
             paths.program_files.as_ref(),
             paths.program_files_x86.as_ref(),
         ]
         .into_iter()
         .flatten()
-        .map(|path| normalize_path_key(path))
+        .map(|path| root_key(path))
         .collect();
         program_roots.sort();
         program_roots.dedup();
@@ -185,20 +184,19 @@ impl PathProtection {
         ]
         .into_iter()
         .flatten()
-        .map(|path| normalize_path_key(path))
+        .map(|path| root_key(path))
         .collect();
 
         let mut user_data: Vec<(&'static str, String)> = Vec::new();
         if let Some(root) = &paths.desktop_user {
-            user_data.push(("desktop", normalize_path_key(root)));
+            user_data.push(("desktop", root_key(root)));
         }
         if let Some(root) = &paths.documents {
-            user_data.push(("documents", normalize_path_key(root)));
+            user_data.push(("documents", root_key(root)));
         }
         if let Some(profile) = &paths.user_profile {
-            let profile = normalize_path_key(profile);
             for folder in USER_DATA_FOLDERS {
-                user_data.push((folder, format!("{profile}\\{folder}")));
+                user_data.push((folder, root_key(&profile.join(folder))));
             }
         }
 
@@ -210,7 +208,7 @@ impl PathProtection {
         ]
         .into_iter()
         .flatten()
-        .map(|root| normalize_path_key(root))
+        .map(|root| root_key(root))
         .collect();
 
         Self {

@@ -1,3 +1,33 @@
+## [0.7.0] - 2026-12-24
+
+### Added
+
+- **Startup Manager redesign & cross-linking:** Rebuilt the Startup tab with a 2-column collapsible sidebar, 3px status rails, synced source/scope pills, warning banner, and bidirectional Applications `Boot` column ↔ Startup Manager jumps with automatic filter relaxation.
+- **Windows Optional Features & Removable Updates providers:** Added two opt-in providers for 14-source discovery, with non-elevated discovery via WMI `Win32_OptionalFeature` and CBS/Uninstall registry; strict `SystemRoot`-anchored `dism.exe`/`wusa.exe` commands with `/NoRestart` and `3010` handling; and dedicated `WindowsComponent` Force/leftover guards.
+- **Drive-letter filtering:** Added the Applications sidebar `DRIVES` filter (`C:\`, `D:\`, etc.) with size tooltips and the CLI `--drive` option.
+- **Delete-on-reboot fallback:** Added Win32 `MoveFileExW` (`MOVEFILE_DELAY_UNTIL_REBOOT`) for locked leftovers with bottom-up post-order directory scheduling and reparse-point safety, exposed via CLI `--delete-on-reboot` and an elevated GUI option.
+- **Read-only `.bcul` import:** Added a zero-dependency, XXE-safe XML parser that matches safe app identity fields while strictly ignoring embedded command/script fields.
+- **Data-driven Installer Quirks table:** Added declarative handling for Chromium, Squirrel/Electron, Inno Setup, NSIS (case-sensitive `/S` + trailing unquoted `_?=`), MSI/WiX (`1605` verified-absent), WiX Burn, InstallShield, and launcher-managed games; surfaced in CLI `--dry-run` and GUI Inspector.
+- **Zero-trace self-uninstallation:** Added `installer/rbu.iss` opt-in data wipe + `/PURGEDATA`, `rbu self-clean`, updater staging hygiene, admin-guarded PATH handling, and `commandline` privilege overrides.
+
+### Changed
+
+- **UI polish:** Shared table column resizing across Applications, Startup, and Hidden tabs (clamped drag guide, double-click reset), widened default `Source` column for `Windows feature`, aligned `Boot` pills (`On`/`Off`/`None`), active sidebar filter highlighting/dimming, and pinned dismissible active filter chips bar.
+- **Release:** Bumped workspace, `Cargo.lock`, installer, and CLI/GUI version to 0.7.0.
+
+### Performance
+
+- **Lazy provider loading:** Lazy-loading Windows Optional Features/Removable Updates and deferring other non-critical startup work cut release cold catalog scans by ~8.4× (`~2.1s → ~250ms` default scan).
+
+### Fixed
+
+- **Consistent Abort & Terminate Hung cancellation:** Wired cancellation through Force-mode pre/post hooks, Force removal stages (preserving `.reg` backup integrity), and Win32 Job Object AppX removal.
+
+### Security / CI
+
+- Pinned all GitHub Actions to 40-char Node 24 SHAs, pinned Inno Setup to `6.7.1`, and added `actions/attest` release provenance attestations.
+- Added structured issue forms + auto-labeler workflow, and a Rustyard listing badge to the README.
+
 ## [0.6.2] - 2026-12-23
 
 ### ⚡ Performance

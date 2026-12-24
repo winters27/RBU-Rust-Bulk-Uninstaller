@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::command::{parse_command, CommandArgument, CommandSpec};
 use crate::model::AppEntry;
 use crate::ports::FileSystem;
-use crate::{ProcessLauncher, ProcessOutcome};
+use crate::{CancelSignal, CancellationToken, ProcessLauncher, ProcessOutcome};
 
 /// Local settings for the two optional hook phases.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,18 +149,21 @@ pub fn run_hook(
     phase: HookPhase,
     timeout: Duration,
 ) -> Result<HookOutcome, String> {
-    run_hook_with_cancel(launcher, spec, app, phase, timeout, || false)
+    let cancel = CancellationToken::new();
+    run_hook_cancellable(launcher, spec, app, phase, timeout, &cancel, &|| {})
 }
 
-/// Like [`run_hook`], while polling `cancelled` between short waits. A cancelled
-/// hook is terminated immediately so queue Abort never waits for the hook timeout.
-pub(crate) fn run_hook_with_cancel(
+/// Like [`run_hook`], while polling `cancel` and `poll` between short waits.
+/// Abort and Terminate Hung both terminate the hook's job object immediately,
+/// so the queue never waits for the hook timeout.
+pub fn run_hook_cancellable(
     launcher: &dyn ProcessLauncher,
     spec: &CommandSpec,
     app: &AppEntry,
     phase: HookPhase,
     timeout: Duration,
-    cancelled: impl Fn() -> bool,
+    cancel: &CancellationToken,
+    poll: &dyn Fn(),
 ) -> Result<HookOutcome, String> {
     let mut command = resolve_placeholders(spec, app, phase);
     let mut env: BTreeMap<String, String> = command.env.clone();
@@ -169,14 +172,28 @@ pub(crate) fn run_hook_with_cancel(
     env.insert("RBU_PHASE".into(), phase.as_str().into());
     command.env = env;
 
+    poll();
+    match cancel.signal() {
+        CancelSignal::Aborted => return Err("hook aborted by user".into()),
+        CancelSignal::Terminated => return Err("hook terminated by user".into()),
+        CancelSignal::None => {}
+    }
     let mut process = launcher
         .launch(&command)
         .map_err(|error| format!("hook launch failed: {error}"))?;
     let started = Instant::now();
     loop {
-        if cancelled() {
-            let _ = process.terminate();
-            return Err("hook cancelled".into());
+        poll();
+        match cancel.signal() {
+            CancelSignal::Aborted => {
+                let _ = process.terminate();
+                return Err("hook aborted by user".into());
+            }
+            CancelSignal::Terminated => {
+                let _ = process.terminate();
+                return Err("hook terminated by user".into());
+            }
+            CancelSignal::None => {}
         }
         let remaining = timeout.saturating_sub(started.elapsed());
         let slice = remaining.min(Duration::from_millis(50));
@@ -185,20 +202,28 @@ pub(crate) fn run_hook_with_cancel(
             .map_err(|error| format!("hook wait failed: {error}"))?
         {
             ProcessOutcome::Exited(0) => {
+                poll();
+                if cancel.is_aborted() {
+                    return Err("hook aborted by user".into());
+                }
                 return Ok(HookOutcome {
                     phase,
                     exit_code: Some(0),
                     timed_out: false,
                     message: None,
-                })
+                });
             }
             ProcessOutcome::Exited(code) => {
+                poll();
+                if cancel.is_aborted() {
+                    return Err("hook aborted by user".into());
+                }
                 return Ok(HookOutcome {
                     phase,
                     exit_code: Some(code),
                     timed_out: false,
                     message: Some(format!("hook exited with code {code}")),
-                })
+                });
             }
             ProcessOutcome::TimedOut if started.elapsed() >= timeout || remaining.is_zero() => {
                 let terminate_error = process.terminate().err();
@@ -398,24 +423,71 @@ mod tests {
     #[test]
     fn cancelled_hook_terminates_process_without_waiting_for_timeout() {
         let terminated = Arc::new(Mutex::new(false));
+        let captured = Arc::new(Mutex::new(Vec::new()));
         let launcher = MockLauncher {
             outcome: ProcessOutcome::TimedOut,
-            captured: Arc::new(Mutex::new(Vec::new())),
+            captured: captured.clone(),
             terminated: terminated.clone(),
         };
         let spec = validate_hook(Some("powershell.exe -File a.ps1"), &RealFileSystem)
             .unwrap()
             .unwrap();
-        let error = run_hook_with_cancel(
+        let abort = CancellationToken::new();
+        abort.abort();
+        let error = run_hook_cancellable(
             &launcher,
             &spec,
             &app(),
             HookPhase::Pre,
             Duration::from_secs(60),
-            || true,
+            &abort,
+            &|| {},
         )
         .unwrap_err();
-        assert_eq!(error, "hook cancelled");
+        assert_eq!(error, "hook aborted by user");
+        assert!(captured.lock().unwrap().is_empty());
+        assert!(!*terminated.lock().unwrap());
+
+        let abort = CancellationToken::new();
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let error = run_hook_cancellable(
+            &launcher,
+            &spec,
+            &app(),
+            HookPhase::Pre,
+            Duration::from_secs(60),
+            &abort,
+            &|| {
+                if polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                    abort.abort();
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, "hook aborted by user");
+        assert_eq!(captured.lock().unwrap().len(), 1);
+        assert!(*terminated.lock().unwrap());
+
+        *terminated.lock().unwrap() = false;
+        captured.lock().unwrap().clear();
+        let terminate = CancellationToken::new();
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let error = run_hook_cancellable(
+            &launcher,
+            &spec,
+            &app(),
+            HookPhase::Pre,
+            Duration::from_secs(60),
+            &terminate,
+            &|| {
+                if polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                    terminate.request_terminate();
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, "hook terminated by user");
+        assert_eq!(captured.lock().unwrap().len(), 1);
         assert!(*terminated.lock().unwrap());
     }
 }

@@ -65,6 +65,9 @@ impl RbuApp {
                 RowAction::ClearFocus => {
                     self.model.focused = None;
                 }
+                RowAction::OpenStartupEntry(entry_id) => {
+                    self.open_startup_entry(&entry_id);
+                }
                 RowAction::SetTags { id, tags } => {
                     self.model.set_tags(&id, tags);
                     self.settings_dirty = true;
@@ -523,10 +526,10 @@ impl RbuApp {
         if self.tab != Tab::Applications {
             self.change_tab(Tab::Applications);
         }
-        if !self.model.reveal(app_id) {
+        let Some(reveal) = self.model.reveal(app_id) else {
             self.set_error("That application is no longer in the list. Rescan to refresh it.");
             return;
-        }
+        };
         self.settings_dirty = true;
         let name = self
             .model
@@ -534,7 +537,31 @@ impl RbuApp {
             .map(|app| app.display_name.clone())
             .unwrap_or_else(|| app_id.to_owned());
         self.scroll_to_focused = Some(ScrollRequest::centered(app_id.to_owned()));
-        self.set_status(format!("Showing {name}"));
+        if reveal.adjusted_filters {
+            self.set_status(format!("Showing {name} · cleared filters to reveal it"));
+        } else {
+            self.set_status(format!("Showing {name}"));
+        }
+    }
+
+    /// Opens `entry_id` from the Applications Boot pill or Inspector: Startup,
+    /// conflicting filters relaxed, row focused, Inspector open.
+    pub(super) fn open_startup_entry(&mut self, entry_id: &str) {
+        if self.tab != Tab::Startup {
+            self.change_tab(Tab::Startup);
+        }
+        let Some(reveal) = self.startup.reveal_entry(entry_id) else {
+            self.set_error("That startup entry is no longer in the list. Reload Startup Manager.");
+            return;
+        };
+        if reveal.adjusted_filters {
+            self.set_status(format!(
+                "Showing {} · cleared filters to reveal it",
+                reveal.name
+            ));
+        } else {
+            self.set_status(format!("Showing {}", reveal.name));
+        }
     }
 
     /// Worker-reported drops and window targets become selection + focus only;
@@ -591,7 +618,7 @@ impl RbuApp {
         if self.tab != Tab::Applications {
             self.change_tab(Tab::Applications);
         }
-        if !self.model.reveal(&first) {
+        if self.model.reveal(&first).is_none() {
             self.set_error("That application is no longer in the list. Rescan to refresh it.");
             return;
         }

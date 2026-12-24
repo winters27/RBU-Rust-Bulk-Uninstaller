@@ -398,10 +398,10 @@ mod tests {
     #[test]
     fn installer_cleanup_script_removes_only_the_staging_literal() {
         let script = installer_update_cleanup_script(Path::new(
-            r"C:\Users\o'brien\AppData\Local\rbu\staging\rbu-update-0.6.2-deadbeef",
+            r"C:\Users\o'brien\AppData\Local\rbu\staging\rbu-update-0.7.0-deadbeef",
         ));
         assert!(script.contains(
-            r"$staging = 'C:\Users\o''brien\AppData\Local\rbu\staging\rbu-update-0.6.2-deadbeef'"
+            r"$staging = 'C:\Users\o''brien\AppData\Local\rbu\staging\rbu-update-0.7.0-deadbeef'"
         ));
         assert!(script.contains("Remove-Item -LiteralPath $staging -Recurse -Force"));
         assert!(script.contains("$MyInvocation.MyCommand.Path"));

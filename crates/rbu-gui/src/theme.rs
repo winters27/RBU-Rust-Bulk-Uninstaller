@@ -90,10 +90,12 @@ pub struct Tokens {
     pub rail_info: Color32,
     /// Crisp `Signed` label in Light; Dark keeps the muted label tone.
     pub signed_label: Color32,
-    /// Boot-column power icon: green when at least one entry is enabled,
-    /// red when linked entries are all disabled.
-    pub boot_enabled: Color32,
-    pub boot_disabled: Color32,
+    /// Boot-column pill: accented when at least one entry is enabled, muted
+    /// when linked entries exist but all are disabled.
+    pub boot_enabled: PillColors,
+    pub boot_disabled: PillColors,
+    /// Non-boot apps get a quiet neutral pill, never a bare drifting dash.
+    pub boot_none: PillColors,
     // Dedicated categorical Source pill triplets. They identify where an app
     // came from, so they never borrow semantic success/warning/danger colours
     // (Orphaned keeps the existing badge_orphan triplet).
@@ -235,8 +237,21 @@ pub const LIGHT: Tokens = Tokens {
     rail_danger: Color32::from_rgb(239, 68, 68),
     rail_info: Color32::from_rgb(37, 99, 235),
     signed_label: Color32::from_rgb(21, 128, 61),
-    boot_enabled: Color32::from_rgb(22, 163, 74),
-    boot_disabled: Color32::from_rgb(220, 38, 38),
+    boot_enabled: PillColors {
+        fill: Color32::from_rgb(226, 239, 252),
+        border: Color32::from_rgb(91, 155, 213),
+        text: Color32::from_rgb(15, 76, 129),
+    },
+    boot_disabled: PillColors {
+        fill: Color32::from_rgb(241, 243, 247),
+        border: Color32::from_rgb(170, 180, 194),
+        text: Color32::from_rgb(74, 85, 104),
+    },
+    boot_none: PillColors {
+        fill: Color32::from_rgb(246, 248, 250),
+        border: Color32::from_rgb(203, 212, 225),
+        text: Color32::from_rgb(91, 101, 116),
+    },
     source_registry: PillColors {
         fill: Color32::from_rgb(241, 245, 249),
         border: Color32::from_rgb(148, 163, 184),
@@ -409,8 +424,21 @@ pub const DARK: Tokens = Tokens {
     rail_danger: Color32::from_rgb(244, 135, 135),
     rail_info: Color32::from_rgb(34, 102, 198),
     signed_label: Color32::from_rgb(175, 185, 200),
-    boot_enabled: Color32::from_rgb(74, 222, 128),
-    boot_disabled: Color32::from_rgb(248, 113, 113),
+    boot_enabled: PillColors {
+        fill: Color32::from_rgb(18, 49, 82),
+        border: Color32::from_rgb(52, 120, 180),
+        text: Color32::from_rgb(147, 197, 253),
+    },
+    boot_disabled: PillColors {
+        fill: Color32::from_rgb(36, 44, 57),
+        border: Color32::from_rgb(86, 98, 116),
+        text: Color32::from_rgb(160, 174, 192),
+    },
+    boot_none: PillColors {
+        fill: Color32::from_rgb(35, 42, 52),
+        border: Color32::from_rgb(71, 85, 105),
+        text: Color32::from_rgb(148, 163, 184),
+    },
     source_registry: PillColors {
         fill: Color32::from_rgb(30, 37, 48),
         border: Color32::from_rgb(59, 71, 88),
@@ -1954,7 +1982,7 @@ mod tests {
     }
 
     #[test]
-    fn source_pills_and_boot_icons_meet_contrast() {
+    fn source_and_boot_pills_meet_contrast() {
         let all_sources = [
             AppSource::Registry,
             AppSource::Msi,
@@ -1999,24 +2027,89 @@ mod tests {
                 },
                 "{label}: Orphaned keeps the long-standing danger pill triplet"
             );
-            for (name, color) in [
+            for (name, pill) in [
                 ("Boot enabled", palette.boot_enabled),
                 ("Boot disabled", palette.boot_disabled),
+                ("Boot none", palette.boot_none),
             ] {
-                for surface in [palette.surface, palette.surface_subtle, palette.stripe] {
-                    assert_contrast(
-                        color,
-                        surface,
-                        3.0,
-                        &format!("{label} {name} icon on {surface:?} row surface"),
-                    );
-                }
+                assert_contrast(
+                    pill.text,
+                    pill.fill,
+                    4.5,
+                    &format!("{label} {name} pill text/fill"),
+                );
+                assert_ne!(pill.border, pill.fill, "{label} {name} pill border");
             }
         }
-        assert_eq!(LIGHT.boot_enabled, Color32::from_rgb(22, 163, 74));
-        assert_eq!(LIGHT.boot_disabled, Color32::from_rgb(220, 38, 38));
-        assert_eq!(DARK.boot_enabled, Color32::from_rgb(74, 222, 128));
-        assert_eq!(DARK.boot_disabled, Color32::from_rgb(248, 113, 113));
+        assert_eq!(
+            LIGHT.boot_enabled,
+            PillColors {
+                fill: Color32::from_rgb(226, 239, 252),
+                border: Color32::from_rgb(91, 155, 213),
+                text: Color32::from_rgb(15, 76, 129),
+            }
+        );
+        assert_eq!(
+            LIGHT.boot_disabled,
+            PillColors {
+                fill: Color32::from_rgb(241, 243, 247),
+                border: Color32::from_rgb(170, 180, 194),
+                text: Color32::from_rgb(74, 85, 104),
+            }
+        );
+        assert_eq!(
+            DARK.boot_enabled,
+            PillColors {
+                fill: Color32::from_rgb(18, 49, 82),
+                border: Color32::from_rgb(52, 120, 180),
+                text: Color32::from_rgb(147, 197, 253),
+            }
+        );
+        assert_eq!(
+            DARK.boot_disabled,
+            PillColors {
+                fill: Color32::from_rgb(36, 44, 57),
+                border: Color32::from_rgb(86, 98, 116),
+                text: Color32::from_rgb(160, 174, 192),
+            }
+        );
+        assert_eq!(
+            LIGHT.boot_none,
+            PillColors {
+                fill: Color32::from_rgb(246, 248, 250),
+                border: Color32::from_rgb(203, 212, 225),
+                text: Color32::from_rgb(91, 101, 116),
+            }
+        );
+        assert_eq!(
+            DARK.boot_none,
+            PillColors {
+                fill: Color32::from_rgb(35, 42, 52),
+                border: Color32::from_rgb(71, 85, 105),
+                text: Color32::from_rgb(148, 163, 184),
+            }
+        );
+    }
+
+    #[test]
+    fn active_filter_chip_tokens_meet_wcag_aa_in_both_themes() {
+        for (dark, palette) in [(false, &LIGHT), (true, &DARK)] {
+            let label = if dark { "dark" } else { "light" };
+            assert_contrast(
+                palette.accent_text,
+                palette.accent_soft,
+                4.5,
+                &format!("{label} active filter chip text/fill"),
+            );
+            assert_ne!(
+                palette.accent_border, palette.accent_soft,
+                "{label} active filter chip border"
+            );
+            assert_ne!(
+                palette.accent_text, palette.text_muted,
+                "{label} active filter chip text must stand out"
+            );
+        }
     }
 
     #[test]
